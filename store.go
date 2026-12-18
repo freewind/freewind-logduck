@@ -1,0 +1,561 @@
+package main
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  app TEXT NOT NULL,
+  version TEXT NOT NULL DEFAULT '',
+  platform TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL DEFAULT '',
+  level TEXT NOT NULL,
+  tag TEXT NOT NULL DEFAULT '',
+  message TEXT NOT NULL,
+  stack TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER,
+  trace_id TEXT NOT NULL DEFAULT '',
+  extra TEXT NOT NULL DEFAULT '',
+  timestamp INTEGER NOT NULL,
+  received_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_logs_app ON logs(app);
+CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
+CREATE INDEX IF NOT EXISTS idx_logs_received_at ON logs(received_at);
+CREATE INDEX IF NOT EXISTS idx_logs_version ON logs(version);
+CREATE INDEX IF NOT EXISTS idx_logs_trace_id ON logs(trace_id);
+CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts USING fts5(message, stack, extra, tokenize='unicode61 remove_diacritics 2');
+
+CREATE TRIGGER IF NOT EXISTS logs_ai AFTER INSERT ON logs BEGIN
+  INSERT INTO logs_fts(rowid, message, stack, extra) VALUES (new.id, new.message, new.stack, new.extra);
+END;
+
+CREATE TRIGGER IF NOT EXISTS logs_ad AFTER DELETE ON logs BEGIN
+  DELETE FROM logs_fts WHERE rowid = old.id;
+END;
+
+CREATE TABLE IF NOT EXISTS heartbeats (
+  app TEXT NOT NULL,
+  instance_id TEXT NOT NULL DEFAULT 'default',
+  version TEXT NOT NULL DEFAULT '',
+  platform TEXT NOT NULL DEFAULT '',
+  host TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'ok',
+  interval_sec INTEGER NOT NULL DEFAULT 60,
+  uptime_sec INTEGER,
+  message TEXT NOT NULL DEFAULT '',
+  metrics TEXT NOT NULL DEFAULT '',
+  last_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (app, instance_id)
+);
+`
+
+type Store struct {
+	db *sql.DB
+}
+
+func OpenStore(path string) (*Store, error) {
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("create db dir: %w", err)
+		}
+	}
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// 单连接串行化写入，避开 SQLite 写锁竞争；本地日志量下吞吐足够。
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) InsertLogs(items []logInsert, now int64) (int, error) {
+	if len(items) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`INSERT INTO logs
+		(app, version, platform, device_id, level, tag, message, stack, duration_ms, trace_id, extra, timestamp, received_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	for _, it := range items {
+		var duration any
+		if it.DurationMS != nil {
+			duration = *it.DurationMS
+		}
+		if _, err := stmt.Exec(it.App, it.Version, it.Platform, it.DeviceID, it.Level, it.Tag, it.Message, it.Stack, duration, it.TraceID, it.Extra, it.Timestamp, now); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(items), nil
+}
+
+type LogFilter struct {
+	App      string
+	Version  string
+	Platform string
+	DeviceID string
+	Level    string
+	Tag      string
+	TraceID  string
+	Q        string
+	From     *int64
+	To       *int64
+	Limit    int
+	Offset   int
+}
+
+func (f LogFilter) HasCondition() bool {
+	return f.App != "" || f.Version != "" || f.Platform != "" || f.DeviceID != "" ||
+		f.Level != "" || f.Tag != "" || f.TraceID != "" || f.Q != "" || f.From != nil || f.To != nil
+}
+
+func escapeLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+func buildFTSQuery(q string) string {
+	var terms []string
+	for _, field := range strings.Fields(q) {
+		field = strings.Trim(field, `"`)
+		if field == "" {
+			continue
+		}
+		field = strings.ReplaceAll(field, `"`, `""`)
+		terms = append(terms, `"`+field+`"`)
+	}
+	return strings.Join(terms, " AND ")
+}
+
+func buildLogWhere(f LogFilter) (string, []any, error) {
+	var conds []string
+	var args []any
+	add := func(cond string, val any) {
+		conds = append(conds, cond)
+		args = append(args, val)
+	}
+	if f.App != "" {
+		add("app = ?", f.App)
+	}
+	if f.Version != "" {
+		add("version = ?", f.Version)
+	}
+	if f.Platform != "" {
+		add("platform = ?", f.Platform)
+	}
+	if f.DeviceID != "" {
+		add("device_id = ?", f.DeviceID)
+	}
+	if f.Level != "" {
+		rank, ok := levelRank[f.Level]
+		if !ok {
+			return "", nil, errors.New("level must be one of debug|info|warn|error")
+		}
+		levels := levelOrder[rank:]
+		placeholders := make([]string, len(levels))
+		for i, lv := range levels {
+			placeholders[i] = "?"
+			args = append(args, lv)
+		}
+		conds = append(conds, "level IN ("+strings.Join(placeholders, ",")+")")
+	}
+	if f.Tag != "" {
+		add("tag = ?", f.Tag)
+	}
+	if f.TraceID != "" {
+		add("trace_id = ?", f.TraceID)
+	}
+	if f.Q != "" {
+		if containsCJK(f.Q) {
+			// unicode61 不切分中日韩文本，中文关键词退回 LIKE 子串匹配。
+			like := "%" + escapeLike(f.Q) + "%"
+			conds = append(conds, `(message LIKE ? ESCAPE '\' OR stack LIKE ? ESCAPE '\' OR extra LIKE ? ESCAPE '\')`)
+			args = append(args, like, like, like)
+		} else if fts := buildFTSQuery(f.Q); fts != "" {
+			conds = append(conds, "id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?)")
+			args = append(args, fts)
+		}
+	}
+	if f.From != nil {
+		add("timestamp >= ?", *f.From)
+	}
+	if f.To != nil {
+		add("timestamp <= ?", *f.To)
+	}
+	if len(conds) == 0 {
+		return "", args, nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args, nil
+}
+
+const logColumns = `id, app, version, platform, device_id, level, tag, message, stack, duration_ms, trace_id, extra, timestamp, received_at`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanLog(row rowScanner) (Log, error) {
+	var l Log
+	var duration sql.NullInt64
+	var extra string
+	err := row.Scan(&l.ID, &l.App, &l.Version, &l.Platform, &l.DeviceID, &l.Level, &l.Tag, &l.Message, &l.Stack, &duration, &l.TraceID, &extra, &l.Timestamp, &l.ReceivedAt)
+	if err != nil {
+		return Log{}, err
+	}
+	if duration.Valid {
+		v := duration.Int64
+		l.DurationMS = &v
+	}
+	l.Extra = rawFromDB(extra)
+	return l, nil
+}
+
+func (s *Store) QueryLogs(f LogFilter) ([]Log, int, error) {
+	where, args, err := buildLogWhere(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM logs"+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	queryArgs := append(append([]any{}, args...), limit, offset)
+	rows, err := s.db.Query("SELECT "+logColumns+" FROM logs"+where+" ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?", queryArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	items := []Log{}
+	for rows.Next() {
+		l, err := scanLog(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		items = append(items, l)
+	}
+	return items, total, rows.Err()
+}
+
+func (s *Store) DeleteLog(id int64) (int64, error) {
+	res, err := s.db.Exec("DELETE FROM logs WHERE id = ?", id)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Store) DeleteLogsByFilter(f LogFilter) (int64, error) {
+	where, args, err := buildLogWhere(f)
+	if err != nil {
+		return 0, err
+	}
+	res, err := s.db.Exec("DELETE FROM logs"+where, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *Store) UpsertHeartbeat(h heartbeatInsert, now int64) error {
+	_, err := s.db.Exec(`INSERT INTO heartbeats
+		(app, instance_id, version, platform, host, status, interval_sec, uptime_sec, message, metrics, last_seen_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(app, instance_id) DO UPDATE SET
+			version = excluded.version,
+			platform = excluded.platform,
+			host = excluded.host,
+			status = excluded.status,
+			interval_sec = excluded.interval_sec,
+			uptime_sec = excluded.uptime_sec,
+			message = excluded.message,
+			metrics = excluded.metrics,
+			last_seen_at = excluded.last_seen_at`,
+		h.App, h.InstanceID, h.Version, h.Platform, h.Host, h.Status, h.IntervalSec, h.UptimeSec, h.Message, h.Metrics, now)
+	return err
+}
+
+func (s *Store) ListHeartbeats(app, liveness, health string, now int64) ([]Heartbeat, error) {
+	var conds []string
+	var args []any
+	if app != "" {
+		conds = append(conds, "app = ?")
+		args = append(args, app)
+	}
+	if health != "" {
+		conds = append(conds, "status = ?")
+		args = append(args, health)
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	rows, err := s.db.Query(`SELECT app, instance_id, version, platform, host, status, interval_sec, uptime_sec, message, metrics, last_seen_at
+		FROM heartbeats`+where+` ORDER BY app ASC, instance_id ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Heartbeat{}
+	for rows.Next() {
+		var hb Heartbeat
+		var uptime sql.NullInt64
+		var metrics string
+		if err := rows.Scan(&hb.App, &hb.InstanceID, &hb.Version, &hb.Platform, &hb.Host, &hb.Status, &hb.IntervalSec, &uptime, &hb.Message, &metrics, &hb.LastSeenAt); err != nil {
+			return nil, err
+		}
+		if uptime.Valid {
+			v := uptime.Int64
+			hb.UptimeSec = &v
+		}
+		hb.Metrics = rawFromDB(metrics)
+		hb.Liveness, hb.SilentMS = heartbeatLiveness(hb.LastSeenAt, int64(hb.IntervalSec), now)
+		if liveness != "" && hb.Liveness != liveness {
+			continue
+		}
+		items = append(items, hb)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) DeleteHeartbeat(app, instanceID string) (int64, error) {
+	res, err := s.db.Exec("DELETE FROM heartbeats WHERE app = ? AND instance_id = ?", app, instanceID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+type LastErrorSummary struct {
+	ID        int64  `json:"id"`
+	Message   string `json:"message"`
+	Tag       string `json:"tag"`
+	Version   string `json:"version"`
+	Platform  string `json:"platform"`
+	TraceID   string `json:"trace_id"`
+	Timestamp int64  `json:"timestamp"`
+}
+
+type AppOverview struct {
+	App             string            `json:"app"`
+	InstancesTotal  int               `json:"instances_total"`
+	InstancesOnline int               `json:"instances_online"`
+	Errors1h        int               `json:"errors_1h"`
+	Warns1h         int               `json:"warns_1h"`
+	Errors24h       int               `json:"errors_24h"`
+	Warns24h        int               `json:"warns_24h"`
+	LatestVersion   string            `json:"latest_version"`
+	LastLogAt       *int64            `json:"last_log_at"`
+	LastError       *LastErrorSummary `json:"last_error"`
+}
+
+func (s *Store) Overview(now int64) ([]AppOverview, error) {
+	apps, err := s.metaValues(`SELECT app FROM logs WHERE app <> '' UNION SELECT app FROM heartbeats WHERE app <> '' ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]AppOverview, 0, len(apps))
+	index := map[string]*AppOverview{}
+	for _, app := range apps {
+		result = append(result, AppOverview{App: app})
+	}
+	for i := range result {
+		index[result[i].App] = &result[i]
+	}
+
+	heartbeats, err := s.ListHeartbeats("", "", "", now)
+	if err != nil {
+		return nil, err
+	}
+	for _, hb := range heartbeats {
+		o := index[hb.App]
+		if o == nil {
+			continue
+		}
+		o.InstancesTotal++
+		if hb.Liveness == "online" {
+			o.InstancesOnline++
+		}
+	}
+
+	since1h := now - int64(time.Hour/time.Millisecond)
+	since24h := now - int64(24*time.Hour/time.Millisecond)
+	rows, err := s.db.Query(`SELECT app, level,
+		SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) AS c1h,
+		COUNT(*) AS c24h
+		FROM logs WHERE level IN ('warn', 'error') AND timestamp >= ?
+		GROUP BY app, level`, since1h, since24h)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var app, level string
+		var c1h, c24h int
+		if err := rows.Scan(&app, &level, &c1h, &c24h); err != nil {
+			return nil, err
+		}
+		o := index[app]
+		if o == nil {
+			continue
+		}
+		if level == "error" {
+			o.Errors1h = c1h
+			o.Errors24h = c24h
+		} else {
+			o.Warns1h = c1h
+			o.Warns24h = c24h
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range result {
+		o := &result[i]
+		var lastAt sql.NullInt64
+		if err := s.db.QueryRow("SELECT MAX(timestamp) FROM logs WHERE app = ?", o.App).Scan(&lastAt); err != nil {
+			return nil, err
+		}
+		if lastAt.Valid {
+			v := lastAt.Int64
+			o.LastLogAt = &v
+		}
+		var version string
+		err := s.db.QueryRow("SELECT version FROM logs WHERE app = ? AND version <> '' ORDER BY timestamp DESC, id DESC LIMIT 1", o.App).Scan(&version)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if version == "" {
+			var hbVersion string
+			err := s.db.QueryRow("SELECT version FROM heartbeats WHERE app = ? AND version <> '' ORDER BY last_seen_at DESC LIMIT 1", o.App).Scan(&hbVersion)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+			version = hbVersion
+		}
+		o.LatestVersion = version
+
+		var le LastErrorSummary
+		err = s.db.QueryRow(`SELECT id, message, tag, version, platform, trace_id, timestamp FROM logs
+			WHERE app = ? AND level = 'error' ORDER BY timestamp DESC, id DESC LIMIT 1`, o.App).
+			Scan(&le.ID, &le.Message, &le.Tag, &le.Version, &le.Platform, &le.TraceID, &le.Timestamp)
+		if err == nil {
+			o.LastError = &le
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+type Meta struct {
+	Apps      []string `json:"apps"`
+	Versions  []string `json:"versions"`
+	Platforms []string `json:"platforms"`
+	Tags      []string `json:"tags"`
+}
+
+func (s *Store) metaValues(query string) ([]string, error) {
+	rows, err := s.db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	values := []string{}
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		values = append(values, v)
+	}
+	return values, rows.Err()
+}
+
+func (s *Store) Meta() (Meta, error) {
+	var m Meta
+	var err error
+	if m.Apps, err = s.metaValues(`SELECT app FROM logs WHERE app <> '' UNION SELECT app FROM heartbeats WHERE app <> '' ORDER BY 1`); err != nil {
+		return m, err
+	}
+	if m.Versions, err = s.metaValues(`SELECT DISTINCT version FROM logs WHERE version <> '' ORDER BY 1`); err != nil {
+		return m, err
+	}
+	if m.Platforms, err = s.metaValues(`SELECT DISTINCT platform FROM logs WHERE platform <> '' ORDER BY 1`); err != nil {
+		return m, err
+	}
+	if m.Tags, err = s.metaValues(`SELECT DISTINCT tag FROM logs WHERE tag <> '' ORDER BY 1`); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+// Cleanup 按保留天数删除过期日志：debug/info 与 warn/error 两档各按 received_at 判定。
+func (s *Store) Cleanup(now int64, retainInfoDays, retainErrorDays int) (int64, int64, error) {
+	if retainInfoDays < 1 {
+		retainInfoDays = 1
+	}
+	if retainErrorDays < 1 {
+		retainErrorDays = 1
+	}
+	infoCutoff := now - int64(retainInfoDays)*int64(24*time.Hour/time.Millisecond)
+	errorCutoff := now - int64(retainErrorDays)*int64(24*time.Hour/time.Millisecond)
+	res1, err := s.db.Exec(`DELETE FROM logs WHERE level IN ('debug', 'info') AND received_at < ?`, infoCutoff)
+	if err != nil {
+		return 0, 0, err
+	}
+	n1, _ := res1.RowsAffected()
+	res2, err := s.db.Exec(`DELETE FROM logs WHERE level IN ('warn', 'error') AND received_at < ?`, errorCutoff)
+	if err != nil {
+		return n1, 0, err
+	}
+	n2, _ := res2.RowsAffected()
+	return n1, n2, nil
+}
+
+// FTSIndexHealthy 供启动日志确认 FTS5 虚表可用。
+func (s *Store) FTSIndexHealthy() error {
+	var n int
+	return s.db.QueryRow(`SELECT COUNT(*) FROM logs_fts`).Scan(&n)
+}

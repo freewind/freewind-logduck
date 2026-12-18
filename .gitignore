@@ -1,4 +1,8 @@
 node_modules
-dist
-.DS_Store
+web/node_modules
 data
+*.db
+*.db-wal
+*.db-shm
+logduck
+.DS_Store
