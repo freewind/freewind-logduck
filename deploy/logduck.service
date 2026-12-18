@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 User=freewind
 WorkingDirectory=/home/freewind/logduck
-Environment=LOGDUCK_ADDR=0.0.0.0:52742
+Environment=LOGDUCK_ADDR=0.0.0.0:52740
 Environment=LOGDUCK_DB=/home/freewind/logduck/data/logduck.db
 ExecStart=/home/freewind/logduck/logduck
 Restart=always

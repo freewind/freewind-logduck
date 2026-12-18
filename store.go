@@ -4,9 +4,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -64,7 +68,16 @@ CREATE TABLE IF NOT EXISTS heartbeats (
 `
 
 type Store struct {
-	db *sql.DB
+	db          *sql.DB
+	writeErrors atomic.Int64
+}
+
+func (s *Store) RecordWriteError() {
+	s.writeErrors.Add(1)
+}
+
+func (s *Store) WriteErrorsTotal() int64 {
+	return s.writeErrors.Load()
 }
 
 func OpenStore(path string) (*Store, error) {
@@ -121,23 +134,25 @@ func (s *Store) InsertLogs(items []logInsert, now int64) (int, error) {
 }
 
 type LogFilter struct {
-	App      string
-	Version  string
-	Platform string
-	DeviceID string
-	Level    string
-	Tag      string
-	TraceID  string
-	Q        string
-	From     *int64
-	To       *int64
-	Limit    int
-	Offset   int
+	App           string
+	Version       string
+	Platform      string
+	DeviceID      string
+	Level         string
+	Tag           string
+	TraceID       string
+	Q             string
+	From          *int64
+	To            *int64
+	MinDurationMS *int64
+	Sort          string
+	Limit         int
+	Offset        int
 }
 
 func (f LogFilter) HasCondition() bool {
 	return f.App != "" || f.Version != "" || f.Platform != "" || f.DeviceID != "" ||
-		f.Level != "" || f.Tag != "" || f.TraceID != "" || f.Q != "" || f.From != nil || f.To != nil
+		f.Level != "" || f.Tag != "" || f.TraceID != "" || f.Q != "" || f.From != nil || f.To != nil || f.MinDurationMS != nil
 }
 
 func escapeLike(s string) string {
@@ -215,6 +230,9 @@ func buildLogWhere(f LogFilter) (string, []any, error) {
 	if f.To != nil {
 		add("timestamp <= ?", *f.To)
 	}
+	if f.MinDurationMS != nil {
+		add("duration_ms >= ?", *f.MinDurationMS)
+	}
 	if len(conds) == 0 {
 		return "", args, nil
 	}
@@ -260,8 +278,12 @@ func (s *Store) QueryLogs(f LogFilter) ([]Log, int, error) {
 	if offset < 0 {
 		offset = 0
 	}
+	orderBy := " ORDER BY timestamp DESC, id DESC"
+	if f.Sort == "duration_desc" {
+		orderBy = " ORDER BY duration_ms DESC, timestamp DESC, id DESC"
+	}
 	queryArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := s.db.Query("SELECT "+logColumns+" FROM logs"+where+" ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?", queryArgs...)
+	rows, err := s.db.Query("SELECT "+logColumns+" FROM logs"+where+orderBy+" LIMIT ? OFFSET ?", queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -377,16 +399,17 @@ type LastErrorSummary struct {
 }
 
 type AppOverview struct {
-	App             string            `json:"app"`
-	InstancesTotal  int               `json:"instances_total"`
-	InstancesOnline int               `json:"instances_online"`
-	Errors1h        int               `json:"errors_1h"`
-	Warns1h         int               `json:"warns_1h"`
-	Errors24h       int               `json:"errors_24h"`
-	Warns24h        int               `json:"warns_24h"`
-	LatestVersion   string            `json:"latest_version"`
-	LastLogAt       *int64            `json:"last_log_at"`
-	LastError       *LastErrorSummary `json:"last_error"`
+	App                   string            `json:"app"`
+	InstancesTotal        int               `json:"instances_total"`
+	InstancesOnline       int               `json:"instances_online"`
+	Errors1h              int               `json:"errors_1h"`
+	Warns1h               int               `json:"warns_1h"`
+	Errors24h             int               `json:"errors_24h"`
+	Warns24h              int               `json:"warns_24h"`
+	LatestVersion         string            `json:"latest_version"`
+	LatestVersionError24h int               `json:"latest_version_error_24h"`
+	LastLogAt             *int64            `json:"last_log_at"`
+	LastError             *LastErrorSummary `json:"last_error"`
 }
 
 func (s *Store) Overview(now int64) ([]AppOverview, error) {
@@ -475,6 +498,11 @@ func (s *Store) Overview(now int64) ([]AppOverview, error) {
 			version = hbVersion
 		}
 		o.LatestVersion = version
+		if version != "" {
+			if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs WHERE app = ? AND version = ? AND level = 'error' AND timestamp >= ?`, o.App, version, since24h).Scan(&o.LatestVersionError24h); err != nil {
+				return nil, err
+			}
+		}
 
 		var le LastErrorSummary
 		err = s.db.QueryRow(`SELECT id, message, tag, version, platform, trace_id, timestamp FROM logs
@@ -558,4 +586,139 @@ func (s *Store) Cleanup(now int64, retainInfoDays, retainErrorDays int) (int64, 
 func (s *Store) FTSIndexHealthy() error {
 	var n int
 	return s.db.QueryRow(`SELECT COUNT(*) FROM logs_fts`).Scan(&n)
+}
+
+type StatsFilter struct {
+	App     string
+	Version string
+	Tag     string
+	Hours   int
+	Sort    string
+	Limit   int
+}
+
+type StatItem struct {
+	App        string   `json:"app"`
+	Version    string   `json:"version"`
+	Tag        string   `json:"tag"`
+	Message    string   `json:"message"`
+	Count      int64    `json:"count"`
+	ErrorCount int64    `json:"error_count"`
+	WarnCount  int64    `json:"warn_count"`
+	TimedCount int64    `json:"timed_count"`
+	AvgMS      *float64 `json:"avg_ms"`
+	MaxMS      *int64   `json:"max_ms"`
+}
+
+func (s *Store) QueryStats(f StatsFilter, now int64) ([]StatItem, error) {
+	hours := f.Hours
+	if hours <= 0 {
+		hours = 24
+	}
+	since := now - int64(hours)*int64(time.Hour/time.Millisecond)
+	conds := []string{"timestamp >= ?"}
+	args := []any{since}
+	if f.App != "" {
+		conds = append(conds, "app = ?")
+		args = append(args, f.App)
+	}
+	if f.Version != "" {
+		conds = append(conds, "version = ?")
+		args = append(args, f.Version)
+	}
+	if f.Tag != "" {
+		conds = append(conds, "tag = ?")
+		args = append(args, f.Tag)
+	}
+	orderBy := "count DESC, max_ms DESC"
+	switch f.Sort {
+	case "avg_ms_desc":
+		orderBy = "avg_ms DESC, count DESC"
+	case "max_ms_desc":
+		orderBy = "max_ms DESC, count DESC"
+	case "error_desc":
+		orderBy = "error_count DESC, warn_count DESC, count DESC"
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	args = append(args, limit)
+	query := `SELECT app, version, tag, message,
+		COUNT(*) AS count,
+		SUM(CASE WHEN level = 'error' THEN 1 ELSE 0 END) AS error_count,
+		SUM(CASE WHEN level = 'warn' THEN 1 ELSE 0 END) AS warn_count,
+		COUNT(duration_ms) AS timed_count,
+		AVG(duration_ms) AS avg_ms,
+		MAX(duration_ms) AS max_ms
+		FROM logs WHERE ` + strings.Join(conds, " AND ") + `
+		GROUP BY app, version, tag, message
+		ORDER BY ` + orderBy + ` LIMIT ?`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []StatItem{}
+	for rows.Next() {
+		var it StatItem
+		var avgMS sql.NullFloat64
+		var maxMS sql.NullInt64
+		if err := rows.Scan(&it.App, &it.Version, &it.Tag, &it.Message, &it.Count, &it.ErrorCount, &it.WarnCount, &it.TimedCount, &avgMS, &maxMS); err != nil {
+			return nil, err
+		}
+		if avgMS.Valid {
+			v := math.Round(avgMS.Float64*10) / 10
+			it.AvgMS = &v
+		}
+		if maxMS.Valid {
+			v := maxMS.Int64
+			it.MaxMS = &v
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+type SelfMetrics struct {
+	DBSizeMB         float64 `json:"db_size_mb"`
+	TotalLogs        int64   `json:"total_logs"`
+	DiskFreeGB       float64 `json:"disk_free_gb"`
+	MemMB            float64 `json:"mem_mb"`
+	Goroutines       int     `json:"goroutines"`
+	WriteErrorsTotal int64   `json:"write_errors_total"`
+}
+
+func (s *Store) CollectSelfMetrics(dbPath string) SelfMetrics {
+	var m SelfMetrics
+	m.Goroutines = runtime.NumGoroutine()
+	m.WriteErrorsTotal = s.WriteErrorsTotal()
+
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	m.MemMB = math.Round(float64(mem.Alloc)/(1024*1024)*10) / 10
+
+	var dbBytes int64
+	for _, p := range []string{dbPath, dbPath + "-wal"} {
+		if info, err := os.Stat(p); err == nil {
+			dbBytes += info.Size()
+		}
+	}
+	m.DBSizeMB = math.Round(float64(dbBytes)/(1024*1024)*100) / 100
+
+	var total int64
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&total); err == nil {
+		m.TotalLogs = total
+	}
+
+	dir := filepath.Dir(dbPath)
+	if dir == "" {
+		dir = "."
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err == nil {
+		freeBytes := float64(st.Bavail) * float64(st.Bsize)
+		m.DiskFreeGB = math.Round(freeBytes/(1024*1024*1024)*100) / 100
+	}
+	return m
 }

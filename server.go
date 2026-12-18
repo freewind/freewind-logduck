@@ -3,12 +3,14 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"mime"
 	"net/http"
 	"path"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -35,11 +37,57 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/heartbeats", s.handleListHeartbeats)
 	mux.HandleFunc("DELETE /api/heartbeats/{app}/{instanceId}", s.handleDeleteHeartbeat)
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
+	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("GET /api/meta", s.handleMeta)
 	mux.HandleFunc("GET /openapi.yaml", s.handleOpenAPIYAML)
 	mux.HandleFunc("GET /openapi.json", s.handleOpenAPIJSON)
 	mux.HandleFunc("/", s.handleStatic)
-	return s.logRequests(mux)
+	return s.withCORS(s.recoverPanic(s.logRequests(mux)))
+}
+
+func (s *Server) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/openapi.") {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Trace-Id")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) recoverPanic(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				stack := string(debug.Stack())
+				msg := fmt.Sprintf("http panic on %s %s: %v", r.Method, r.URL.Path, rec)
+				log.Printf("%s\n%s", msg, stack)
+				now := time.Now().UnixMilli()
+				// 单次非递归写入自身错误，失败仅打 stderr，绝不二次入库。
+				if _, err := s.store.InsertLogs([]logInsert{{
+					App:       "logduck",
+					Version:   buildVersion,
+					Platform:  "linux",
+					Level:     "error",
+					Tag:       "panic",
+					Message:   msg,
+					Stack:     stack,
+					Timestamp: now,
+				}}, now); err != nil {
+					s.store.RecordWriteError()
+					log.Printf("self-log panic failed: %v", err)
+				}
+				writeErr(w, http.StatusInternalServerError, "internal server error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) logRequests(next http.Handler) http.Handler {
@@ -128,6 +176,7 @@ func (s *Server) handlePostLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	inserted, err := s.store.InsertLogs(items, now)
 	if err != nil {
+		s.store.RecordWriteError()
 		log.Printf("insert logs: %v", err)
 		writeErr(w, http.StatusInternalServerError, "failed to write logs")
 		return
@@ -177,6 +226,14 @@ func parseLogFilter(q map[string][]string) (LogFilter, error) {
 	if f.To, err = parseOptionalInt64(q, "to"); err != nil {
 		return f, err
 	}
+	if f.MinDurationMS, err = parseOptionalInt64(q, "min_duration_ms"); err != nil {
+		return f, err
+	}
+	sortBy := strings.TrimSpace(firstValue(q, "sort"))
+	if sortBy != "" && sortBy != "time_desc" && sortBy != "duration_desc" {
+		return f, errors.New("sort must be one of time_desc|duration_desc")
+	}
+	f.Sort = sortBy
 	if raw := strings.TrimSpace(firstValue(q, "limit")); raw != "" {
 		limit, err := strconv.Atoi(raw)
 		if err != nil || limit < 0 {
@@ -274,6 +331,7 @@ func (s *Server) handlePostHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UnixMilli()
 	if err := s.store.UpsertHeartbeat(hb, now); err != nil {
+		s.store.RecordWriteError()
 		log.Printf("upsert heartbeat: %v", err)
 		writeErr(w, http.StatusInternalServerError, "failed to store heartbeat")
 		return
@@ -340,6 +398,56 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"generated_at": now, "apps": apps})
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := StatsFilter{
+		App:     strings.TrimSpace(firstValue(q, "app")),
+		Version: strings.TrimSpace(firstValue(q, "version")),
+		Tag:     strings.TrimSpace(firstValue(q, "tag")),
+		Sort:    strings.TrimSpace(firstValue(q, "sort")),
+		Hours:   24,
+		Limit:   100,
+	}
+	if f.Sort != "" && f.Sort != "count_desc" && f.Sort != "avg_ms_desc" && f.Sort != "max_ms_desc" && f.Sort != "error_desc" {
+		writeErr(w, http.StatusBadRequest, "sort must be one of count_desc|avg_ms_desc|max_ms_desc|error_desc")
+		return
+	}
+	if raw := strings.TrimSpace(firstValue(q, "hours")); raw != "" {
+		hours, err := strconv.Atoi(raw)
+		if err != nil || hours <= 0 {
+			writeErr(w, http.StatusBadRequest, "hours must be a positive integer")
+			return
+		}
+		if hours > 720 {
+			hours = 720
+		}
+		f.Hours = hours
+	}
+	if raw := strings.TrimSpace(firstValue(q, "limit")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit <= 0 {
+			writeErr(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		if limit > 500 {
+			limit = 500
+		}
+		f.Limit = limit
+	}
+	now := time.Now().UnixMilli()
+	items, err := s.store.QueryStats(f, now)
+	if err != nil {
+		log.Printf("query stats: %v", err)
+		writeErr(w, http.StatusInternalServerError, "failed to query stats")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"generated_at": now,
+		"hours":        f.Hours,
+		"items":        items,
+	})
 }
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {

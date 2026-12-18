@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -24,6 +25,8 @@ var webFiles embed.FS
 
 //go:embed openapi.yaml
 var openapiYAML []byte
+
+var buildVersion = "dev"
 
 type Config struct {
 	Addr            string
@@ -65,7 +68,7 @@ func envDurationOr(key string, def time.Duration) time.Duration {
 
 func loadConfig() Config {
 	cfg := Config{}
-	flag.StringVar(&cfg.Addr, "addr", envOr("LOGDUCK_ADDR", "0.0.0.0:52742"), "listen address (env LOGDUCK_ADDR)")
+	flag.StringVar(&cfg.Addr, "addr", envOr("LOGDUCK_ADDR", "0.0.0.0:52740"), "listen address (env LOGDUCK_ADDR)")
 	flag.StringVar(&cfg.DBPath, "db", envOr("LOGDUCK_DB", "logduck.db"), "sqlite database path (env LOGDUCK_DB)")
 	flag.IntVar(&cfg.RetainInfoDays, "retain-days", envIntOr("LOGDUCK_RETAIN_DAYS", 14), "retention days for debug/info logs (env LOGDUCK_RETAIN_DAYS)")
 	flag.IntVar(&cfg.RetainErrorDays, "retain-error-days", envIntOr("LOGDUCK_RETAIN_ERROR_DAYS", 90), "retention days for warn/error logs (env LOGDUCK_RETAIN_ERROR_DAYS)")
@@ -123,7 +126,60 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	stopCleanup := make(chan struct{})
+	startedAt := time.Now()
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "router"
+	}
+
+	// 启动哨兵：直接写库，单次尝试，失败仅打 stderr，绝不走 HTTP 自调或重试。
+	func() {
+		now := startedAt.UnixMilli()
+		extraBytes, _ := json.Marshal(map[string]any{
+			"addr":              cfg.Addr,
+			"db":                cfg.DBPath,
+			"retain_info_days":  cfg.RetainInfoDays,
+			"retain_error_days": cfg.RetainErrorDays,
+			"go_version":        runtime.Version(),
+		})
+		if _, err := store.InsertLogs([]logInsert{{
+			App:       "logduck",
+			Version:   buildVersion,
+			Platform:  runtime.GOOS,
+			DeviceID:  host,
+			Level:     "info",
+			Tag:       "lifecycle",
+			Message:   "app_started",
+			Extra:     string(extraBytes),
+			Timestamp: now,
+		}}, now); err != nil {
+			store.RecordWriteError()
+			log.Printf("self startup log failed: %v", err)
+		}
+	}()
+
+	writeSelfHeartbeat := func() {
+		now := time.Now().UnixMilli()
+		uptime := int64(time.Since(startedAt).Seconds())
+		metricsBytes, _ := json.Marshal(store.CollectSelfMetrics(cfg.DBPath))
+		if err := store.UpsertHeartbeat(heartbeatInsert{
+			App:         "logduck",
+			InstanceID:  host,
+			Version:     buildVersion,
+			Platform:    runtime.GOOS,
+			Host:        host,
+			Status:      "ok",
+			IntervalSec: 60,
+			UptimeSec:   &uptime,
+			Message:     "self telemetry",
+			Metrics:     string(metricsBytes),
+		}, now); err != nil {
+			store.RecordWriteError()
+			log.Printf("self heartbeat failed: %v", err)
+		}
+	}
+
+	stopBackground := make(chan struct{})
 	go func() {
 		runCleanup(store, cfg)
 		interval := cfg.CleanupInterval
@@ -136,14 +192,28 @@ func main() {
 			select {
 			case <-ticker.C:
 				runCleanup(store, cfg)
-			case <-stopCleanup:
+			case <-stopBackground:
 				return
 			}
 		}
 	}()
 
 	go func() {
-		log.Printf("logduck listening on %s (db=%s, retain debug/info=%dd, warn/error=%dd)", cfg.Addr, cfg.DBPath, cfg.RetainInfoDays, cfg.RetainErrorDays)
+		writeSelfHeartbeat()
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				writeSelfHeartbeat()
+			case <-stopBackground:
+				return
+			}
+		}
+	}()
+
+	go func() {
+		log.Printf("logduck listening on %s (version=%s, db=%s, retain debug/info=%dd, warn/error=%dd)", cfg.Addr, buildVersion, cfg.DBPath, cfg.RetainInfoDays, cfg.RetainErrorDays)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server: %v", err)
 		}
@@ -152,7 +222,7 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
-	close(stopCleanup)
+	close(stopBackground)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {

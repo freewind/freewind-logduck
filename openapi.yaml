@@ -10,7 +10,7 @@ info:
       `<= 1.5x` 为 online，`1.5x ~ 3x` 为 stale，`> 3x` 为 offline。
     - debug/info 日志默认保留 14 天，warn/error 默认保留 90 天。
 servers:
-  - url: http://192.168.1.2:52742
+  - url: http://192.168.1.2:52740
     description: 家里软路由（内网）
 paths:
   /api/logs:
@@ -88,6 +88,8 @@ paths:
         - { name: q, in: query, schema: { type: string }, description: 关键词 / FTS5 查询 }
         - { name: from, in: query, schema: { type: integer, format: int64 }, description: 起始时间（客户端毫秒时间戳，闭区间） }
         - { name: to, in: query, schema: { type: integer, format: int64 }, description: 结束时间（客户端毫秒时间戳，闭区间） }
+        - { name: min_duration_ms, in: query, schema: { type: integer, format: int64 }, description: 最小耗时过滤（毫秒，含） }
+        - { name: sort, in: query, schema: { type: string, enum: [time_desc, duration_desc], default: time_desc }, description: 排序方式：按时间倒序或按耗时倒序 }
         - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 500 }, description: 每页条数，最大 500 }
         - { name: offset, in: query, schema: { type: integer, default: 0 }, description: 偏移量 }
       responses:
@@ -217,7 +219,7 @@ paths:
   /api/overview:
     get:
       summary: 总览聚合
-      description: 按应用聚合在线实例数、最近 1h/24h 的 error/warn 计数、最新版本与最近一条报错。时间窗口基于日志的 `timestamp` 字段。
+      description: 按应用聚合在线实例数、最近 1h/24h 的 error/warn 计数、最新版本及其 24h 报错数与最近一条报错。时间窗口基于日志的 `timestamp` 字段。
       tags: [overview]
       responses:
         '200':
@@ -233,6 +235,27 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/AppOverview'
+  /api/stats:
+    get:
+      summary: 按操作聚合统计（高频调用 / 跨版本性能对比）
+      description: 按 (app, version, tag, message) 聚合最近 N 小时内的调用次数、报错/警告数、平均耗时与最大耗时，用于发现高频重复调用、N+1 性能退化与隐性降级。
+      tags: [stats]
+      parameters:
+        - { name: app, in: query, schema: { type: string }, description: 应用标识（精确匹配） }
+        - { name: version, in: query, schema: { type: string }, description: 版本（精确匹配） }
+        - { name: tag, in: query, schema: { type: string }, description: 标签（精确匹配） }
+        - { name: hours, in: query, schema: { type: integer, default: 24, maximum: 720 }, description: 统计时间窗口（小时） }
+        - { name: sort, in: query, schema: { type: string, enum: [count_desc, avg_ms_desc, max_ms_desc, error_desc], default: count_desc }, description: 排序方式 }
+        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 500 }, description: 返回条数上限 }
+      responses:
+        '200':
+          description: 聚合统计列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
   /api/meta:
     get:
       summary: 筛选项
@@ -386,7 +409,7 @@ components:
         timestamp: { type: integer, format: int64 }
     AppOverview:
       type: object
-      required: [app, instances_total, instances_online, errors_1h, warns_1h, errors_24h, warns_24h, latest_version, last_log_at, last_error]
+      required: [app, instances_total, instances_online, errors_1h, warns_1h, errors_24h, warns_24h, latest_version, latest_version_error_24h, last_log_at, last_error]
       properties:
         app: { type: string }
         instances_total: { type: integer }
@@ -396,11 +419,36 @@ components:
         errors_24h: { type: integer }
         warns_24h: { type: integer }
         latest_version: { type: string }
+        latest_version_error_24h: { type: integer, description: 当前最新版本最近 24h 的 error 数 }
         last_log_at: { type: integer, format: int64, nullable: true }
         last_error:
           allOf:
             - $ref: '#/components/schemas/LastErrorSummary'
           nullable: true
+    StatItem:
+      type: object
+      required: [app, version, tag, message, count, error_count, warn_count, timed_count]
+      properties:
+        app: { type: string }
+        version: { type: string }
+        tag: { type: string }
+        message: { type: string }
+        count: { type: integer, format: int64 }
+        error_count: { type: integer, format: int64 }
+        warn_count: { type: integer, format: int64 }
+        timed_count: { type: integer, format: int64 }
+        avg_ms: { type: number, nullable: true }
+        max_ms: { type: integer, format: int64, nullable: true }
+    StatsResponse:
+      type: object
+      required: [generated_at, hours, items]
+      properties:
+        generated_at: { type: integer, format: int64 }
+        hours: { type: integer }
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/StatItem'
     Meta:
       type: object
       required: [apps, versions, platforms, tags]

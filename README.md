@@ -4,13 +4,13 @@
 
 - 后端：Go + 纯 Go SQLite（`modernc.org/sqlite`，零 CGO，WAL 模式 + FTS5 全文索引）
 - 前端：React + TypeScript + Tailwind + shadcn 风格组件，Vite 构建后 `go:embed` 进二进制
-- 默认监听 `0.0.0.0:52742`，部署在软路由 `http://192.168.1.2:52742`
+- 默认监听 `0.0.0.0:52740`，部署在软路由 `http://192.168.1.2:52740`（所有 `/api/*` 与 `/openapi.*` 放行 CORS）
 
 ## 配置
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `-addr` | `LOGDUCK_ADDR` | `0.0.0.0:52742` | 监听地址 |
+| `-addr` | `LOGDUCK_ADDR` | `0.0.0.0:52740` | 监听地址 |
 | `-db` | `LOGDUCK_DB` | `logduck.db` | SQLite 文件路径 |
 | `-retain-days` | `LOGDUCK_RETAIN_DAYS` | `14` | debug/info 日志保留天数 |
 | `-retain-error-days` | `LOGDUCK_RETAIN_ERROR_DAYS` | `90` | warn/error 日志保留天数 |
@@ -29,22 +29,23 @@
 完整规范见 `GET /openapi.yaml` 与 `GET /openapi.json`，页面文档在 `/docs`。
 
 - `POST /api/logs`：单条对象或数组批量写入，返回 `{"inserted": n}`
-- `GET /api/logs`：按 `app`、`version`、`platform`、`device_id`、`level`（阈值）、`tag`、`trace_id`、`q`、`from`、`to`、`limit`、`offset` 查询，按时间倒序
+- `GET /api/logs`：按 `app`、`version`、`platform`、`device_id`、`level`（阈值）、`tag`、`trace_id`、`q`、`from`、`to`、`min_duration_ms`、`sort`（`time_desc | duration_desc`）、`limit`、`offset` 查询
 - `DELETE /api/logs/{id}`、`DELETE /api/logs`（按条件批量删，至少一个条件）
 - `POST /api/heartbeat`、`GET /api/heartbeats`（`app`、`status`、`health` 筛选）、`DELETE /api/heartbeats/{app}/{instanceId}`
-- `GET /api/overview`：按应用聚合在线实例数、1h/24h 的 error/warn 计数、最新版本与最近一条报错
+- `GET /api/overview`：按应用聚合在线实例数、1h/24h 的 error/warn 计数、最新版本及最新版本 24h 报错数与最近一条报错
+- `GET /api/stats`：按 `(app, version, tag, message)` 聚合最近 N 小时调用次数、报错/警告数、平均与最大耗时
 - `GET /api/meta`：`apps`、`versions`、`platforms`、`tags`
 
 ## 本地开发
 
 ```bash
-# 前端开发（Vite 代理 /api 到本机 52742）
+# 前端开发（Vite 代理 /api 到本机 52740）
 cd web && pnpm install && pnpm dev
 
 # 构建前端并嵌入二进制
 cd web && pnpm build
 go build -o logduck .
-./logduck -addr 127.0.0.1:52742 -db ./data/logduck.db
+./logduck -addr 127.0.0.1:52740 -db ./data/logduck.db
 ```
 
 ## 交叉编译与部署
@@ -65,7 +66,7 @@ Wants=network-online.target
 [Service]
 User=freewind
 WorkingDirectory=/home/freewind/logduck
-Environment=LOGDUCK_ADDR=0.0.0.0:52742
+Environment=LOGDUCK_ADDR=0.0.0.0:52740
 Environment=LOGDUCK_DB=/home/freewind/logduck/data/logduck.db
 ExecStart=/home/freewind/logduck/logduck
 Restart=always

@@ -11,9 +11,9 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api": "http://127.0.0.1:52742",
-      "/openapi.yaml": "http://127.0.0.1:52742",
-      "/openapi.json": "http://127.0.0.1:52742",
+      "/api": "http://127.0.0.1:52740",
+      "/openapi.yaml": "http://127.0.0.1:52740",
+      "/openapi.json": "http://127.0.0.1:52740",
     },
   },
   build: { outDir: "dist", emptyOutDir: true },
