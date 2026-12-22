@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,7 +28,28 @@ var webFiles embed.FS
 //go:embed openapi.yaml
 var openapiYAML []byte
 
+//go:embed VERSION
+var versionFile string
+
 var buildVersion = "dev"
+
+func resolveBuildVersion() string {
+	if buildVersion != "" && buildVersion != "dev" {
+		return buildVersion
+	}
+	base := strings.TrimSpace(versionFile)
+	if base == "" {
+		base = "0.0.0"
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range info.Settings {
+			if s.Key == "vcs.revision" && len(s.Value) >= 7 {
+				return base + "+" + s.Value[:7]
+			}
+		}
+	}
+	return base + "+dev"
+}
 
 type Config struct {
 	Addr            string
@@ -98,6 +121,7 @@ func runCleanup(store *Store, cfg Config) {
 }
 
 func main() {
+	buildVersion = resolveBuildVersion()
 	cfg := loadConfig()
 
 	store, err := OpenStore(cfg.DBPath)
