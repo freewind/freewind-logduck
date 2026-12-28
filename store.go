@@ -37,10 +37,11 @@ CREATE TABLE IF NOT EXISTS logs (
 
 DROP INDEX IF EXISTS idx_logs_app;
 DROP INDEX IF EXISTS idx_logs_timestamp;
+DROP INDEX IF EXISTS idx_logs_received_at;
 CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
-CREATE INDEX IF NOT EXISTS idx_logs_received_at ON logs(received_at);
 CREATE INDEX IF NOT EXISTS idx_logs_version ON logs(version);
 CREATE INDEX IF NOT EXISTS idx_logs_trace_id ON logs(trace_id);
+CREATE INDEX IF NOT EXISTS idx_logs_received_at_level ON logs(received_at, level);
 CREATE INDEX IF NOT EXISTS idx_logs_app_ts ON logs(app, timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_app_level_ts ON logs(app, level, timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_ts_level_app ON logs(timestamp, level, app);
@@ -474,11 +475,12 @@ func (s *Store) Overview(now int64) ([]AppOverview, error) {
 
 	since1h := now - int64(time.Hour/time.Millisecond)
 	since24h := now - int64(24*time.Hour/time.Millisecond)
-	// 命中覆盖索引 idx_logs_ts_level_app(timestamp, level, app)，零回表。
+	// 强制命中覆盖索引 idx_logs_ts_level_app，避免 SQLite 误选 idx_logs_level 回表扫全量 warn/error。
 	rows, err := s.readDB.Query(`SELECT app, level,
 		SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) AS c1h,
 		COUNT(*) AS c24h
-		FROM logs WHERE timestamp >= ? AND level IN ('warn', 'error')
+		FROM logs INDEXED BY idx_logs_ts_level_app
+		WHERE timestamp >= ? AND level IN ('warn', 'error')
 		GROUP BY app, level`, since1h, since24h)
 	if err != nil {
 		return nil, err
@@ -590,7 +592,8 @@ func (s *Store) Meta() (Meta, error) {
 	return m, nil
 }
 
-// Cleanup 按保留天数删除过期日志：debug/info 与 warn/error 两档各按 received_at 判定。
+// Cleanup 按保留天数分批删除过期日志：debug/info 与 warn/error 两档各按 received_at 判定。
+// 分批删每批 1000 行，避免首次 14 天到期时单事务长锁写并撑爆 WAL。
 func (s *Store) Cleanup(now int64, retainInfoDays, retainErrorDays int) (int64, int64, error) {
 	if retainInfoDays < 1 {
 		retainInfoDays = 1
@@ -600,17 +603,34 @@ func (s *Store) Cleanup(now int64, retainInfoDays, retainErrorDays int) (int64, 
 	}
 	infoCutoff := now - int64(retainInfoDays)*int64(24*time.Hour/time.Millisecond)
 	errorCutoff := now - int64(retainErrorDays)*int64(24*time.Hour/time.Millisecond)
-	res1, err := s.db.Exec(`DELETE FROM logs WHERE level IN ('debug', 'info') AND received_at < ?`, infoCutoff)
-	if err != nil {
-		return 0, 0, err
-	}
-	n1, _ := res1.RowsAffected()
-	res2, err := s.db.Exec(`DELETE FROM logs WHERE level IN ('warn', 'error') AND received_at < ?`, errorCutoff)
+	n1, err := s.deleteExpiredBatched(infoCutoff, "'debug', 'info'")
 	if err != nil {
 		return n1, 0, err
 	}
-	n2, _ := res2.RowsAffected()
-	return n1, n2, nil
+	n2, err := s.deleteExpiredBatched(errorCutoff, "'warn', 'error'")
+	return n1, n2, err
+}
+
+func (s *Store) deleteExpiredBatched(cutoff int64, levelsSQL string) (int64, error) {
+	const batchSize = 1000
+	q := `DELETE FROM logs WHERE id IN (
+		SELECT id FROM logs INDEXED BY idx_logs_received_at_level
+		WHERE received_at < ? AND level IN (` + levelsSQL + `)
+		LIMIT ?
+	)`
+	var total int64
+	for {
+		res, err := s.db.Exec(q, cutoff, batchSize)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n < batchSize {
+			return total, nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // FTSIndexHealthy 供启动日志确认 FTS5 虚表可用。
@@ -675,6 +695,11 @@ func (s *Store) QueryStats(f StatsFilter, now int64) ([]StatItem, error) {
 		limit = 100
 	}
 	args = append(args, limit)
+	// 显式按时间或应用索引裁剪窗口，避免 SQLite 误用 idx_logs_app_ver_level_ts 全扫整表。
+	indexHint := "INDEXED BY idx_logs_ts_level_app"
+	if f.App != "" {
+		indexHint = "INDEXED BY idx_logs_app_ts"
+	}
 	query := `SELECT app, version, tag, message,
 		COUNT(*) AS count,
 		SUM(CASE WHEN level = 'error' THEN 1 ELSE 0 END) AS error_count,
@@ -682,7 +707,7 @@ func (s *Store) QueryStats(f StatsFilter, now int64) ([]StatItem, error) {
 		COUNT(duration_ms) AS timed_count,
 		AVG(duration_ms) AS avg_ms,
 		MAX(duration_ms) AS max_ms
-		FROM logs WHERE ` + strings.Join(conds, " AND ") + `
+		FROM logs ` + indexHint + ` WHERE ` + strings.Join(conds, " AND ") + `
 		GROUP BY app, version, tag, message
 		ORDER BY ` + orderBy + ` LIMIT ?`
 	rows, err := s.readDB.Query(query, args...)

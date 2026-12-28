@@ -99,7 +99,10 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/openapi.") {
-			log.Printf("%s %s %d %s", r.Method, r.URL.RequestURI(), rec.status, time.Since(start).Round(time.Millisecond))
+			dur := time.Since(start)
+			if rec.status >= http.StatusBadRequest || dur >= 200*time.Millisecond {
+				log.Printf("%s %s %d %s", r.Method, r.URL.RequestURI(), rec.status, dur.Round(time.Millisecond))
+			}
 		}
 	})
 }
