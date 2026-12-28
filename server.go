@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,14 +22,16 @@ type Server struct {
 	web         fs.FS
 	openapiYAML []byte
 	openapiJSON []byte
+	startedAt   time.Time
 }
 
-func NewServer(store *Store, web fs.FS, openapiYAML, openapiJSON []byte) *Server {
-	return &Server{store: store, web: web, openapiYAML: openapiYAML, openapiJSON: openapiJSON}
+func NewServer(store *Store, web fs.FS, openapiYAML, openapiJSON []byte, startedAt time.Time) *Server {
+	return &Server{store: store, web: web, openapiYAML: openapiYAML, openapiJSON: openapiJSON, startedAt: startedAt}
 }
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("POST /api/logs", s.handlePostLogs)
 	mux.HandleFunc("GET /api/logs", s.handleListLogs)
 	mux.HandleFunc("DELETE /api/logs", s.handleDeleteLogsByFilter)
@@ -387,6 +390,28 @@ func (s *Server) handleDeleteHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int64{"deleted": deleted})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	now := time.Now()
+	if err := s.store.Ping(ctx); err != nil {
+		log.Printf("health ping: %v", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":         false,
+			"error":      "database unavailable",
+			"checked_at": now.UnixMilli(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"version":            buildVersion,
+		"uptime_sec":         int64(now.Sub(s.startedAt).Seconds()),
+		"write_errors_total": s.store.WriteErrorsTotal(),
+		"checked_at":         now.UnixMilli(),
+	})
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {

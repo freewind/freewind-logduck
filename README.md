@@ -20,7 +20,7 @@
 
 ## 数据库
 
-- `logs`：`id`、`app`、`version`、`platform`、`device_id`、`level`、`tag`、`message`、`stack`、`duration_ms`、`trace_id`、`extra`、`timestamp`、`received_at`；为 `app`、`level`、`received_at`、`version`、`trace_id` 建索引。
+- `logs`：`id`、`app`、`version`、`platform`、`device_id`、`level`、`tag`、`message`、`stack`、`duration_ms`、`trace_id`、`extra`、`timestamp`、`received_at`；建立 `level`、`received_at`、`version`、`trace_id` 单列索引及 `(app, timestamp DESC, id DESC)`、`(app, level, timestamp DESC, id DESC)`、`(timestamp, level, app)`、`(app, version, level, timestamp)` 复合索引。
 - `logs_fts`：FTS5 虚表，索引 `message`、`stack`、`extra`，由触发器随 `logs` 增删同步。
 - `heartbeats`：以 `(app, instance_id)` 为主键，UPSERT 保存最新快照；查询时按 `last_seen_at` 与 `interval_sec` 动态计算 `online`（`<= 1.5x`）、`stale`（`1.5x ~ 3x`）、`offline`（`> 3x`）。
 
@@ -28,6 +28,7 @@
 
 完整规范见 `GET /openapi.yaml` 与 `GET /openapi.json`，页面文档在 `/docs`。
 
+- `GET /api/health`：轻量健康检查（只做 DB `SELECT 1` 探测，返回版本、运行时长、写错计数，不扫日志表）
 - `POST /api/logs`：单条对象或数组批量写入，返回 `{"inserted": n}`
 - `GET /api/logs`：按 `app`、`version`、`platform`、`device_id`、`level`（阈值）、`tag`、`trace_id`、`q`、`from`、`to`、`min_duration_ms`、`sort`（`time_desc | duration_desc`）、`limit`、`offset` 查询
 - `DELETE /api/logs/{id}`、`DELETE /api/logs`（按条件批量删，至少一个条件）

@@ -10,6 +10,7 @@ import { fetchOpenAPISpec } from "@/lib/api";
 type SampleTab = "curl" | "typescript" | "kotlin" | "go";
 
 const endpoints: [string, string, string][] = [
+  ["GET", "/api/health", "轻量健康检查（仅做 DB SELECT 1 连通性探测，不扫描日志表）"],
   ["POST", "/api/logs", "写入日志：单条 JSON 对象或 JSON 数组批量上报，返回 {\"inserted\": n}"],
   ["GET", "/api/logs", "查询日志：app / version / platform / device_id / level(阈值) / tag / trace_id / q / from / to / limit / offset，按时间倒序"],
   ["DELETE", "/api/logs/{id}", "删除单条日志"],

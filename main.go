@@ -143,14 +143,14 @@ func main() {
 		log.Fatalf("embedded web assets missing: %v", err)
 	}
 
-	srv := NewServer(store, webRoot, openapiYAML, openapiJSON)
+	startedAt := time.Now()
+	srv := NewServer(store, webRoot, openapiYAML, openapiJSON, startedAt)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	startedAt := time.Now()
 	host, _ := os.Hostname()
 	if host == "" {
 		host = "router"

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -34,12 +35,16 @@ CREATE TABLE IF NOT EXISTS logs (
   received_at INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_logs_app ON logs(app);
+DROP INDEX IF EXISTS idx_logs_app;
+DROP INDEX IF EXISTS idx_logs_timestamp;
 CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
 CREATE INDEX IF NOT EXISTS idx_logs_received_at ON logs(received_at);
 CREATE INDEX IF NOT EXISTS idx_logs_version ON logs(version);
 CREATE INDEX IF NOT EXISTS idx_logs_trace_id ON logs(trace_id);
-CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp);
+CREATE INDEX IF NOT EXISTS idx_logs_app_ts ON logs(app, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_app_level_ts ON logs(app, level, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_ts_level_app ON logs(timestamp, level, app);
+CREATE INDEX IF NOT EXISTS idx_logs_app_ver_level_ts ON logs(app, version, level, timestamp);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts USING fts5(message, stack, extra, tokenize='unicode61 remove_diacritics 2');
 
@@ -69,6 +74,7 @@ CREATE TABLE IF NOT EXISTS heartbeats (
 
 type Store struct {
 	db          *sql.DB
+	readDB      *sql.DB
 	writeErrors atomic.Int64
 }
 
@@ -86,21 +92,36 @@ func OpenStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
-	db, err := sql.Open("sqlite", dsn)
+	writeDSN := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// 单连接串行化写入，避开 SQLite 写锁竞争；本地日志量下吞吐足够。
+	// 写连接单连接串行化，避开 SQLite 写锁竞争。
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	// WAL 模式下分离只读连接池，避免慢查询阻塞写入与探活。
+	readDSN := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=query_only(1)"
+	readDB, err := sql.Open("sqlite", readDSN)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open sqlite reader: %w", err)
+	}
+	readDB.SetMaxOpenConns(4)
+	return &Store{db: db, readDB: readDB}, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	return errors.Join(s.readDB.Close(), s.db.Close())
+}
+
+func (s *Store) Ping(ctx context.Context) error {
+	var one int
+	return s.readDB.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+}
 
 func (s *Store) InsertLogs(items []logInsert, now int64) (int, error) {
 	if len(items) == 0 {
@@ -267,7 +288,7 @@ func (s *Store) QueryLogs(f LogFilter) ([]Log, int, error) {
 		return nil, 0, err
 	}
 	var total int
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM logs"+where, args...).Scan(&total); err != nil {
+	if err := s.readDB.QueryRow("SELECT COUNT(*) FROM logs"+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	limit := f.Limit
@@ -283,7 +304,7 @@ func (s *Store) QueryLogs(f LogFilter) ([]Log, int, error) {
 		orderBy = " ORDER BY duration_ms DESC, timestamp DESC, id DESC"
 	}
 	queryArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := s.db.Query("SELECT "+logColumns+" FROM logs"+where+orderBy+" LIMIT ? OFFSET ?", queryArgs...)
+	rows, err := s.readDB.Query("SELECT "+logColumns+" FROM logs"+where+orderBy+" LIMIT ? OFFSET ?", queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -352,7 +373,7 @@ func (s *Store) ListHeartbeats(app, liveness, health string, now int64) ([]Heart
 	if len(conds) > 0 {
 		where = " WHERE " + strings.Join(conds, " AND ")
 	}
-	rows, err := s.db.Query(`SELECT app, instance_id, version, platform, host, status, interval_sec, uptime_sec, message, metrics, last_seen_at
+	rows, err := s.readDB.Query(`SELECT app, instance_id, version, platform, host, status, interval_sec, uptime_sec, message, metrics, last_seen_at
 		FROM heartbeats`+where+` ORDER BY app ASC, instance_id ASC`, args...)
 	if err != nil {
 		return nil, err
@@ -413,7 +434,17 @@ type AppOverview struct {
 }
 
 func (s *Store) Overview(now int64) ([]AppOverview, error) {
-	apps, err := s.metaValues(`SELECT app FROM logs WHERE app <> '' UNION SELECT app FROM heartbeats WHERE app <> '' ORDER BY 1`)
+	// 借助 idx_logs_app_ts 做松散跳扫，按应用数做 B-tree seek，避免全量扫 logs。
+	apps, err := s.metaValues(`WITH RECURSIVE apps(app) AS (
+		SELECT MIN(app) FROM logs WHERE app <> ''
+		UNION ALL
+		SELECT (SELECT MIN(app) FROM logs WHERE app > apps.app)
+		FROM apps WHERE apps.app IS NOT NULL
+	)
+	SELECT app FROM apps WHERE app IS NOT NULL
+	UNION
+	SELECT app FROM heartbeats WHERE app <> ''
+	ORDER BY 1`)
 	if err != nil {
 		return nil, err
 	}
@@ -443,10 +474,11 @@ func (s *Store) Overview(now int64) ([]AppOverview, error) {
 
 	since1h := now - int64(time.Hour/time.Millisecond)
 	since24h := now - int64(24*time.Hour/time.Millisecond)
-	rows, err := s.db.Query(`SELECT app, level,
+	// 命中覆盖索引 idx_logs_ts_level_app(timestamp, level, app)，零回表。
+	rows, err := s.readDB.Query(`SELECT app, level,
 		SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) AS c1h,
 		COUNT(*) AS c24h
-		FROM logs WHERE level IN ('warn', 'error') AND timestamp >= ?
+		FROM logs WHERE timestamp >= ? AND level IN ('warn', 'error')
 		GROUP BY app, level`, since1h, since24h)
 	if err != nil {
 		return nil, err
@@ -476,22 +508,21 @@ func (s *Store) Overview(now int64) ([]AppOverview, error) {
 
 	for i := range result {
 		o := &result[i]
-		var lastAt sql.NullInt64
-		if err := s.db.QueryRow("SELECT MAX(timestamp) FROM logs WHERE app = ?", o.App).Scan(&lastAt); err != nil {
+		var lastAt int64
+		err := s.readDB.QueryRow(`SELECT timestamp FROM logs WHERE app = ? ORDER BY timestamp DESC, id DESC LIMIT 1`, o.App).Scan(&lastAt)
+		if err == nil {
+			o.LastLogAt = &lastAt
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-		if lastAt.Valid {
-			v := lastAt.Int64
-			o.LastLogAt = &v
-		}
 		var version string
-		err := s.db.QueryRow("SELECT version FROM logs WHERE app = ? AND version <> '' ORDER BY timestamp DESC, id DESC LIMIT 1", o.App).Scan(&version)
+		err = s.readDB.QueryRow(`SELECT version FROM logs WHERE app = ? AND version <> '' ORDER BY timestamp DESC, id DESC LIMIT 1`, o.App).Scan(&version)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
 		if version == "" {
 			var hbVersion string
-			err := s.db.QueryRow("SELECT version FROM heartbeats WHERE app = ? AND version <> '' ORDER BY last_seen_at DESC LIMIT 1", o.App).Scan(&hbVersion)
+			err := s.readDB.QueryRow(`SELECT version FROM heartbeats WHERE app = ? AND version <> '' ORDER BY last_seen_at DESC LIMIT 1`, o.App).Scan(&hbVersion)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return nil, err
 			}
@@ -499,13 +530,13 @@ func (s *Store) Overview(now int64) ([]AppOverview, error) {
 		}
 		o.LatestVersion = version
 		if version != "" {
-			if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs WHERE app = ? AND version = ? AND level = 'error' AND timestamp >= ?`, o.App, version, since24h).Scan(&o.LatestVersionError24h); err != nil {
+			if err := s.readDB.QueryRow(`SELECT COUNT(*) FROM logs WHERE app = ? AND version = ? AND level = 'error' AND timestamp >= ?`, o.App, version, since24h).Scan(&o.LatestVersionError24h); err != nil {
 				return nil, err
 			}
 		}
 
 		var le LastErrorSummary
-		err = s.db.QueryRow(`SELECT id, message, tag, version, platform, trace_id, timestamp FROM logs
+		err = s.readDB.QueryRow(`SELECT id, message, tag, version, platform, trace_id, timestamp FROM logs
 			WHERE app = ? AND level = 'error' ORDER BY timestamp DESC, id DESC LIMIT 1`, o.App).
 			Scan(&le.ID, &le.Message, &le.Tag, &le.Version, &le.Platform, &le.TraceID, &le.Timestamp)
 		if err == nil {
@@ -525,7 +556,7 @@ type Meta struct {
 }
 
 func (s *Store) metaValues(query string) ([]string, error) {
-	rows, err := s.db.Query(query)
+	rows, err := s.readDB.Query(query)
 	if err != nil {
 		return nil, err
 	}
@@ -585,7 +616,7 @@ func (s *Store) Cleanup(now int64, retainInfoDays, retainErrorDays int) (int64, 
 // FTSIndexHealthy 供启动日志确认 FTS5 虚表可用。
 func (s *Store) FTSIndexHealthy() error {
 	var n int
-	return s.db.QueryRow(`SELECT COUNT(*) FROM logs_fts`).Scan(&n)
+	return s.readDB.QueryRow(`SELECT COUNT(*) FROM logs_fts`).Scan(&n)
 }
 
 type StatsFilter struct {
@@ -654,7 +685,7 @@ func (s *Store) QueryStats(f StatsFilter, now int64) ([]StatItem, error) {
 		FROM logs WHERE ` + strings.Join(conds, " AND ") + `
 		GROUP BY app, version, tag, message
 		ORDER BY ` + orderBy + ` LIMIT ?`
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.readDB.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -707,7 +738,7 @@ func (s *Store) CollectSelfMetrics(dbPath string) SelfMetrics {
 	m.DBSizeMB = math.Round(float64(dbBytes)/(1024*1024)*100) / 100
 
 	var total int64
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&total); err == nil {
+	if err := s.readDB.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&total); err == nil {
 		m.TotalLogs = total
 	}
 
