@@ -1,13 +1,15 @@
 [Unit]
 Description=LogDuck log and heartbeat receiver
-After=network-online.target
+After=network-online.target local-fs.target
 Wants=network-online.target
+RequiresMountsFor=/mnt/1T-soft
 
 [Service]
 User=freewind
 WorkingDirectory=/home/freewind/logduck
 Environment=LOGDUCK_ADDR=0.0.0.0:52740
 Environment=LOGDUCK_DB=/home/freewind/logduck/data/logduck.db
+Environment=LOGDUCK_IMAGES_DIR=/mnt/1T-soft/logduck/images
 ExecStart=/home/freewind/logduck/logduck
 Restart=always
 RestartSec=3

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -85,6 +86,11 @@ CREATE TABLE IF NOT EXISTS heartbeats (
   metrics TEXT NOT NULL DEFAULT '',
   last_seen_at INTEGER NOT NULL,
   PRIMARY KEY (app, instance_id)
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 `
 
@@ -1035,4 +1041,77 @@ func (s *Store) CollectSelfMetrics(dbPath string) SelfMetrics {
 		m.DiskFreeGB = math.Round(freeBytes/(1024*1024*1024)*100) / 100
 	}
 	return m
+}
+
+const (
+	settingRetainInfoDays         = "retain_info_days"
+	settingRetainErrorDays        = "retain_error_days"
+	settingCleanupIntervalMinutes = "cleanup_interval_minutes"
+)
+
+func (s *Store) LoadCleanupSettings(defaults CleanupSettings) (CleanupSettings, error) {
+	out := defaults
+	rows, err := s.readDB.Query(`SELECT key, value FROM settings WHERE key IN (?, ?, ?)`,
+		settingRetainInfoDays, settingRetainErrorDays, settingCleanupIntervalMinutes)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return out, err
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 {
+			continue
+		}
+		switch k {
+		case settingRetainInfoDays:
+			out.RetainInfoDays = n
+		case settingRetainErrorDays:
+			out.RetainErrorDays = n
+		case settingCleanupIntervalMinutes:
+			out.CleanupIntervalMinutes = n
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveCleanupSettings(cfg CleanupSettings) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`INSERT INTO settings (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	pairs := [][2]string{
+		{settingRetainInfoDays, strconv.Itoa(cfg.RetainInfoDays)},
+		{settingRetainErrorDays, strconv.Itoa(cfg.RetainErrorDays)},
+		{settingCleanupIntervalMinutes, strconv.Itoa(cfg.CleanupIntervalMinutes)},
+	}
+	for _, p := range pairs {
+		if _, err := stmt.Exec(p[0], p[1]); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ImagesStorageStats() (count int64, sizeMB, freeGB float64) {
+	var imgBytes int64
+	if err := s.readDB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM log_images`).Scan(&count, &imgBytes); err == nil {
+		sizeMB = math.Round(float64(imgBytes)/(1024*1024)*100) / 100
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(s.imagesDir, &st); err == nil {
+		freeBytes := float64(st.Bavail) * float64(st.Bsize)
+		freeGB = math.Round(freeBytes/(1024*1024*1024)*100) / 100
+	}
+	return count, sizeMB, freeGB
 }

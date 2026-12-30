@@ -114,18 +114,6 @@ func openapiJSONFromYAML(raw []byte) ([]byte, error) {
 	return json.Marshal(doc)
 }
 
-func runCleanup(store *Store, cfg Config) {
-	now := time.Now().UnixMilli()
-	infoN, errN, orphanN, err := store.Cleanup(now, cfg.RetainInfoDays, cfg.RetainErrorDays)
-	if err != nil {
-		log.Printf("cleanup failed: %v", err)
-		return
-	}
-	if infoN+errN+orphanN > 0 {
-		log.Printf("cleanup removed %d debug/info logs (>%dd), %d warn/error logs (>%dd), %d orphan images", infoN, cfg.RetainInfoDays, errN, cfg.RetainErrorDays, orphanN)
-	}
-}
-
 func main() {
 	buildVersion = resolveBuildVersion()
 	cfg := loadConfig()
@@ -149,8 +137,22 @@ func main() {
 		log.Fatalf("embedded web assets missing: %v", err)
 	}
 
+	defaultIntervalMin := int(cfg.CleanupInterval / time.Minute)
+	if defaultIntervalMin < 1 {
+		defaultIntervalMin = 60
+	}
+	cleanupCfg, err := store.LoadCleanupSettings(CleanupSettings{
+		RetainInfoDays:         cfg.RetainInfoDays,
+		RetainErrorDays:        cfg.RetainErrorDays,
+		CleanupIntervalMinutes: defaultIntervalMin,
+	})
+	if err != nil {
+		log.Fatalf("load settings: %v", err)
+	}
+
 	startedAt := time.Now()
 	srv := NewServer(store, webRoot, openapiYAML, openapiJSON, startedAt)
+	srv.SetInitialCleanupSettings(cleanupCfg)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Routes(),
@@ -210,23 +212,7 @@ func main() {
 	}
 
 	stopBackground := make(chan struct{})
-	go func() {
-		runCleanup(store, cfg)
-		interval := cfg.CleanupInterval
-		if interval <= 0 {
-			interval = time.Hour
-		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				runCleanup(store, cfg)
-			case <-stopBackground:
-				return
-			}
-		}
-	}()
+	srv.StartCleanupLoop(stopBackground)
 
 	go func() {
 		writeSelfHeartbeat()
@@ -243,7 +229,7 @@ func main() {
 	}()
 
 	go func() {
-		log.Printf("logduck listening on %s (version=%s, db=%s, images=%s, retain debug/info=%dd, warn/error=%dd)", cfg.Addr, buildVersion, cfg.DBPath, cfg.ImagesDir, cfg.RetainInfoDays, cfg.RetainErrorDays)
+		log.Printf("logduck listening on %s (version=%s, db=%s, images=%s, retain debug/info=%dd, warn/error=%dd, cleanup every %dm)", cfg.Addr, buildVersion, cfg.DBPath, cfg.ImagesDir, cleanupCfg.RetainInfoDays, cleanupCfg.RetainErrorDays, cleanupCfg.CleanupIntervalMinutes)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server: %v", err)
 		}

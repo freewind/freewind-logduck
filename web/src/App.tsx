@@ -1,4 +1,4 @@
-import { BookOpen, Bird, HeartPulse, LayoutDashboard, ScrollText } from "lucide-react";
+import { BookOpen, Bird, HeartPulse, LayoutDashboard, ScrollText, Settings } from "lucide-react";
 import { useCallback, useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import type { LogQuery } from "@/lib/api";
@@ -6,20 +6,22 @@ import { DocsView } from "@/views/DocsView";
 import { HeartbeatsView } from "@/views/HeartbeatsView";
 import { LogsView } from "@/views/LogsView";
 import { OverviewView } from "@/views/OverviewView";
+import { SettingsView } from "@/views/SettingsView";
 
-type View = "overview" | "logs" | "heartbeats" | "docs";
+type View = "overview" | "logs" | "heartbeats" | "settings" | "docs";
 
 const views: { key: View; label: string; icon: ReactNode }[] = [
   { key: "overview", label: "总览", icon: <LayoutDashboard /> },
   { key: "logs", label: "日志", icon: <ScrollText /> },
   { key: "heartbeats", label: "心跳", icon: <HeartPulse /> },
+  { key: "settings", label: "设置", icon: <Settings /> },
   { key: "docs", label: "API 文档", icon: <BookOpen /> },
 ];
 
 function initialView(): View {
   if (window.location.pathname === "/docs") return "docs";
   const hash = window.location.hash.replace(/^#\/?/, "").split("?")[0];
-  if (hash === "logs" || hash === "heartbeats" || hash === "docs") return hash;
+  if (hash === "logs" || hash === "heartbeats" || hash === "settings" || hash === "docs") return hash;
   return "overview";
 }
 
@@ -84,6 +86,7 @@ export function App() {
         {view === "overview" ? <OverviewView onOpenLogs={openLogs} onOpenHeartbeats={openHeartbeats} /> : null}
         {view === "logs" ? <LogsView key={`logs-${seedKey}`} seed={logSeed} /> : null}
         {view === "heartbeats" ? <HeartbeatsView key={`hb-${seedKey}`} seed={heartbeatSeed} /> : null}
+        {view === "settings" ? <SettingsView /> : null}
         {view === "docs" ? <DocsView /> : null}
       </main>
     </div>

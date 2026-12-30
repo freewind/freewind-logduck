@@ -11,7 +11,10 @@ type SampleTab = "curl" | "typescript" | "kotlin" | "go";
 
 const endpoints: [string, string, string][] = [
   ["GET", "/api/health", "轻量健康检查（仅做 DB SELECT 1 连通性探测，不扫描日志表）"],
-  ["POST", "/api/images", "上传图片附件：multipart/form-data 字段 file（png/jpeg/webp/gif，最大 10MB），返回 {id, url, mime_type, size_bytes}"],
+  ["GET", "/api/settings", "读取日志清理周期、保留天数、上次清理结果及图片存储信息"],
+  ["PUT", "/api/settings", "更新日志保留天数与清理周期（持久化到 SQLite 并立即重置定时器）"],
+  ["POST", "/api/cleanup", "立即执行一次过期日志与孤儿图片清理"],
+  ["POST", "/api/images", "上传图片附件：multipart/form-data 字段 file（png/jpeg/webp/gif，最大 10MB），后端自动等比缩放到 ≤1080px 并转为有损 WebP（q=80）"],
   ["GET", "/api/images/{id}", "读取图片附件内容"],
   ["POST", "/api/logs", "写入日志：单条 JSON 对象或 JSON 数组批量上报（可选 images: [id]），返回 {\"inserted\": n}"],
   ["GET", "/api/logs", "查询日志：app / version / platform / device_id / level(阈值) / tag / trace_id / q / from / to / has_images / limit / offset，按时间倒序"],

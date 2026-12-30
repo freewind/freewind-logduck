@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +19,47 @@ import (
 	"testing/fstest"
 	"time"
 )
+
+func makeTestPNGWithSize(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var state uint32 = 0x12345678
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			state = state*1664525 + 1013904223
+			n := uint8(state >> 24)
+			img.Set(x, y, color.RGBA{R: uint8((x + int(n/3)) % 256), G: uint8((y + int(n/2)) % 256), B: n, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func probeImageSize(t *testing.T, data []byte) (int, int) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "probe.webp")
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatalf("write probe file: %v", err)
+	}
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=width,height", "-of", "csv=p=0", p).Output()
+	if err != nil {
+		t.Fatalf("ffprobe failed: %v", err)
+	}
+	parts := strings.Split(strings.TrimSpace(string(out)), ",")
+	if len(parts) != 2 {
+		t.Fatalf("unexpected ffprobe output: %q", string(out))
+	}
+	w, err1 := strconv.Atoi(parts[0])
+	h, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		t.Fatalf("parse ffprobe size %q: %v %v", string(out), err1, err2)
+	}
+	return w, h
+}
 
 func makeTestPNG(t *testing.T) []byte {
 	t.Helper()
@@ -101,7 +143,7 @@ func TestImageUploadValidationAndFetch(t *testing.T) {
 		t.Fatalf("expected 400 for empty file, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Valid PNG upload -> 200
+	// Valid PNG upload -> 200 (transcoded to WebP)
 	pngData := makeTestPNG(t)
 	rec = uploadMultipart(t, h, "file", "shot.png", pngData)
 	if rec.Code != http.StatusOK {
@@ -111,7 +153,7 @@ func TestImageUploadValidationAndFetch(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &img); err != nil {
 		t.Fatalf("decode image response: %v", err)
 	}
-	if img.ID == "" || img.URL != "/api/images/"+img.ID || img.MimeType != "image/png" || img.SizeBytes != int64(len(pngData)) {
+	if img.ID == "" || img.URL != "/api/images/"+img.ID || img.MimeType != "image/webp" || img.SizeBytes <= 0 {
 		t.Fatalf("unexpected image metadata: %+v", img)
 	}
 
@@ -122,8 +164,8 @@ func TestImageUploadValidationAndFetch(t *testing.T) {
 	if getRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 fetching image, got %d", getRec.Code)
 	}
-	if got := getRec.Header().Get("Content-Type"); got != "image/png" {
-		t.Fatalf("expected Content-Type image/png, got %q", got)
+	if got := getRec.Header().Get("Content-Type"); got != "image/webp" {
+		t.Fatalf("expected Content-Type image/webp, got %q", got)
 	}
 	if got := getRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("expected nosniff header, got %q", got)
@@ -132,8 +174,50 @@ func TestImageUploadValidationAndFetch(t *testing.T) {
 		t.Fatalf("expected immutable cache-control, got %q", getRec.Header().Get("Cache-Control"))
 	}
 	body, _ := io.ReadAll(getRec.Result().Body)
-	if !bytes.Equal(body, pngData) {
-		t.Fatalf("downloaded bytes mismatch")
+	if int64(len(body)) != img.SizeBytes {
+		t.Fatalf("downloaded byte length mismatch: got %d want %d", len(body), img.SizeBytes)
+	}
+	if w, ht := probeImageSize(t, body); w != 2 || ht != 2 {
+		t.Fatalf("expected small image not upscaled (2x2), got %dx%d", w, ht)
+	}
+
+	// Large landscape PNG -> scaled down to width 1080, aspect ratio preserved
+	largeData := makeTestPNGWithSize(t, 2000, 1000)
+	largeRec := uploadMultipart(t, h, "file", "large.png", largeData)
+	if largeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for large png upload, got %d: %s", largeRec.Code, largeRec.Body.String())
+	}
+	var largeImg LogImage
+	if err := json.Unmarshal(largeRec.Body.Bytes(), &largeImg); err != nil {
+		t.Fatalf("decode large image response: %v", err)
+	}
+	if largeImg.MimeType != "image/webp" || largeImg.SizeBytes >= int64(len(largeData)) {
+		t.Fatalf("expected compressed webp smaller than %d bytes, got %+v", len(largeData), largeImg)
+	}
+	largeGet := httptest.NewRequest(http.MethodGet, largeImg.URL, nil)
+	largeGetRec := httptest.NewRecorder()
+	h.ServeHTTP(largeGetRec, largeGet)
+	largeBody, _ := io.ReadAll(largeGetRec.Result().Body)
+	if w, ht := probeImageSize(t, largeBody); w != 1080 || ht != 540 {
+		t.Fatalf("expected resized image 1080x540, got %dx%d", w, ht)
+	}
+
+	// Large portrait PNG -> scaled down to height 1080, aspect ratio preserved
+	portraitData := makeTestPNGWithSize(t, 1200, 2400)
+	portraitRec := uploadMultipart(t, h, "file", "portrait.png", portraitData)
+	if portraitRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for portrait png upload, got %d: %s", portraitRec.Code, portraitRec.Body.String())
+	}
+	var portraitImg LogImage
+	if err := json.Unmarshal(portraitRec.Body.Bytes(), &portraitImg); err != nil {
+		t.Fatalf("decode portrait image response: %v", err)
+	}
+	portraitGet := httptest.NewRequest(http.MethodGet, portraitImg.URL, nil)
+	portraitGetRec := httptest.NewRecorder()
+	h.ServeHTTP(portraitGetRec, portraitGet)
+	portraitBody, _ := io.ReadAll(portraitGetRec.Result().Body)
+	if w, ht := probeImageSize(t, portraitBody); w != 540 || ht != 1080 {
+		t.Fatalf("expected resized portrait 540x1080, got %dx%d", w, ht)
 	}
 
 	// Missing image -> 404
@@ -289,5 +373,100 @@ func TestAttachQueryDeleteAndCleanupImages(t *testing.T) {
 	}
 	if _, err := os.Stat(pExpired); !os.IsNotExist(err) {
 		t.Fatalf("expected expired log image file %s removed, err=%v", pExpired, err)
+	}
+}
+
+func TestSettingsAndManualCleanup(t *testing.T) {
+	srv, store, imagesDir := newTestServer(t)
+	h := srv.Routes()
+
+	// Default settings
+	req := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var got SettingsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if got.RetainInfoDays != 14 || got.RetainErrorDays != 90 || got.CleanupIntervalMinutes != 60 {
+		t.Fatalf("unexpected defaults: %+v", got)
+	}
+	if got.ImagesDir != imagesDir {
+		t.Fatalf("expected images_dir=%q, got %q", imagesDir, got.ImagesDir)
+	}
+
+	// Update settings with invalid value -> 400
+	badBody := strings.NewReader(`{"retain_info_days":0,"retain_error_days":90,"cleanup_interval_minutes":60}`)
+	badReq := httptest.NewRequest(http.MethodPut, "/api/settings", badBody)
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid settings, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Valid PUT persists in SQLite
+	putBody := strings.NewReader(`{"retain_info_days":7,"retain_error_days":30,"cleanup_interval_minutes":15}`)
+	putReq := httptest.NewRequest(http.MethodPut, "/api/settings", putBody)
+	putReq.Header.Set("Content-Type", "application/json")
+	putRec := httptest.NewRecorder()
+	h.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("put settings failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+	loaded, err := store.LoadCleanupSettings(CleanupSettings{RetainInfoDays: 14, RetainErrorDays: 90, CleanupIntervalMinutes: 60})
+	if err != nil {
+		t.Fatalf("load persisted settings: %v", err)
+	}
+	if loaded.RetainInfoDays != 7 || loaded.RetainErrorDays != 30 || loaded.CleanupIntervalMinutes != 15 {
+		t.Fatalf("unexpected persisted settings: %+v", loaded)
+	}
+
+	// Insert an 8-day-old info log and trigger POST /api/cleanup -> deleted under 7-day policy
+	old := time.Now().Add(-8 * 24 * time.Hour).UnixMilli()
+	if _, err := store.InsertLogs([]logInsert{{App: "app1", Level: "info", Message: "stale", Timestamp: old}}, old); err != nil {
+		t.Fatalf("insert stale log: %v", err)
+	}
+	cleanReq := httptest.NewRequest(http.MethodPost, "/api/cleanup", nil)
+	cleanRec := httptest.NewRecorder()
+	h.ServeHTTP(cleanRec, cleanReq)
+	if cleanRec.Code != http.StatusOK {
+		t.Fatalf("manual cleanup failed: %d %s", cleanRec.Code, cleanRec.Body.String())
+	}
+	var cleanRes CleanupResult
+	if err := json.Unmarshal(cleanRec.Body.Bytes(), &cleanRes); err != nil {
+		t.Fatalf("decode cleanup result: %v", err)
+	}
+	if cleanRes.InfoDeleted != 1 {
+		t.Fatalf("expected 1 info log deleted under 7d retention, got %+v", cleanRes)
+	}
+}
+
+func TestCORSAllowAll(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	h := srv.Routes()
+
+	for _, path := range []string{"/api/settings", "/openapi.yaml", "/any/path"} {
+		req := httptest.NewRequest(http.MethodOptions, path, nil)
+		req.Header.Set("Origin", "https://example.com")
+		req.Header.Set("Access-Control-Request-Method", "PATCH")
+		req.Header.Set("Access-Control-Request-Headers", "X-Custom-Header")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("%s OPTIONS expected 204, got %d", path, rec.Code)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+			t.Fatalf("%s Allow-Origin expected *, got %q", path, got)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "*" {
+			t.Fatalf("%s Allow-Methods expected *, got %q", path, got)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "*" {
+			t.Fatalf("%s Allow-Headers expected *, got %q", path, got)
+		}
 	}
 }

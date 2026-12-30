@@ -108,6 +108,27 @@ export type MetaResponse = {
   tags: string[];
 };
 
+export type CleanupSettings = {
+  retain_info_days: number;
+  retain_error_days: number;
+  cleanup_interval_minutes: number;
+};
+
+export type CleanupResult = {
+  info_deleted: number;
+  error_deleted: number;
+  orphan_images_deleted: number;
+  ran_at: number;
+};
+
+export type SettingsResponse = CleanupSettings & {
+  images_dir: string;
+  images_disk_free_gb: number;
+  images_count: number;
+  images_size_mb: number;
+  last_cleanup: CleanupResult | null;
+};
+
 export type LogQuery = {
   app?: string;
   version?: string;
@@ -199,6 +220,23 @@ export function fetchOverview() {
 
 export function fetchMeta() {
   return request<MetaResponse>("/api/meta");
+}
+
+export function fetchSettings() {
+  return request<SettingsResponse>("/api/settings");
+}
+
+export function updateSettings(payload: CleanupSettings) {
+  return request<SettingsResponse>("/api/settings", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function runCleanupNow() {
+  return request<CleanupResult>("/api/cleanup", {
+    method: "POST",
+  });
 }
 
 export function fetchOpenAPISpec() {

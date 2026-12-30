@@ -8,8 +8,8 @@ info:
     - 心跳按 (app, instance_id) 覆盖保存最新快照，不保留历史流水。
     - 心跳在线状态按 last_seen_at 与 interval_sec 动态计算：
       `<= 1.5x` 为 online，`1.5x ~ 3x` 为 stale，`> 3x` 为 offline。
-    - debug/info 日志默认保留 14 天，warn/error 默认保留 90 天。
-    - 图片附件通过 `POST /api/images` 上传（multipart 字段 `file`，支持 png/jpeg/webp/gif，单张最大 10MB），拿到 `id` 后在 `POST /api/logs` 的 `images` 字段绑定；删除或过期清理日志时同步删除关联图片文件，未绑定的孤儿图片 1 小时后自动清理。
+    - debug/info 日志默认保留 14 天，warn/error 默认保留 90 天，默认每 60 分钟清理一次；可在 `/api/settings` 或网页「设置」页修改并持久化。
+    - 图片附件通过 `POST /api/images` 上传（multipart 字段 `file`，支持 png/jpeg/webp/gif，单张最大 10MB），后端自动用 `ffmpeg` 等比缩放至长宽均不超过 1080px 并转为有损 WebP（q=80）；拿到 `id` 后在 `POST /api/logs` 的 `images` 字段绑定；删除或过期清理日志时同步删除关联图片文件，未绑定的孤儿图片 1 小时后自动清理。
 servers:
   - url: http://192.168.1.2:52740
     description: 家里软路由（内网）
@@ -32,6 +32,47 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Health'
+  /api/settings:
+    get:
+      summary: 获取清理策略与图片存储信息
+      tags: [settings]
+      responses:
+        '200':
+          description: 当前设置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettingsResponse'
+    put:
+      summary: 更新日志清理策略
+      description: 持久化到 SQLite 并立即重置后台清理定时器。
+      tags: [settings]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CleanupSettings'
+      responses:
+        '200':
+          description: 更新后的设置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettingsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/cleanup:
+    post:
+      summary: 立即执行一次清理
+      tags: [settings]
+      responses:
+        '200':
+          description: 清理结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CleanupResult'
   /api/logs:
     post:
       summary: 写入日志
@@ -166,7 +207,7 @@ paths:
   /api/images:
     post:
       summary: 上传图片附件
-      description: "使用 `multipart/form-data` 上传单张图片（字段名 `file`），支持 `png` / `jpeg` / `webp` / `gif`，最大 10MB。返回图片元数据与 `id`，随后在 `POST /api/logs` 中通过 `images: [id]` 绑定到日志。未绑定的孤儿图片将在 1 小时后随清理任务删除。"
+      description: "使用 `multipart/form-data` 上传单张图片（字段名 `file`），支持 `png` / `jpeg` / `webp` / `gif`，最大 10MB。后端等比缩放到长宽均不超过 1080px 并转为有损 WebP（q=80；GIF 保留动画）。返回图片元数据与 `id`，随后在 `POST /api/logs` 中通过 `images: [id]` 绑定到日志。未绑定的孤儿图片将在 1 小时后随清理任务删除。"
       tags: [images]
       requestBody:
         required: true
@@ -390,6 +431,35 @@ components:
       required: [deleted]
       properties:
         deleted: { type: integer, format: int64 }
+    CleanupSettings:
+      type: object
+      required: [retain_info_days, retain_error_days, cleanup_interval_minutes]
+      properties:
+        retain_info_days: { type: integer, minimum: 1, maximum: 3650 }
+        retain_error_days: { type: integer, minimum: 1, maximum: 3650 }
+        cleanup_interval_minutes: { type: integer, minimum: 1, maximum: 10080 }
+    CleanupResult:
+      type: object
+      required: [info_deleted, error_deleted, orphan_images_deleted, ran_at]
+      properties:
+        info_deleted: { type: integer, format: int64 }
+        error_deleted: { type: integer, format: int64 }
+        orphan_images_deleted: { type: integer, format: int64 }
+        ran_at: { type: integer, format: int64 }
+    SettingsResponse:
+      allOf:
+        - $ref: '#/components/schemas/CleanupSettings'
+        - type: object
+          required: [images_dir, images_disk_free_gb, images_count, images_size_mb]
+          properties:
+            images_dir: { type: string }
+            images_disk_free_gb: { type: number }
+            images_count: { type: integer, format: int64 }
+            images_size_mb: { type: number }
+            last_cleanup:
+              allOf:
+                - $ref: '#/components/schemas/CleanupResult'
+              nullable: true
     LogImage:
       type: object
       required: [id, url, mime_type, size_bytes]

@@ -16,6 +16,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -25,15 +26,99 @@ type Server struct {
 	openapiYAML []byte
 	openapiJSON []byte
 	startedAt   time.Time
+
+	settingsMu  sync.Mutex
+	settings    CleanupSettings
+	lastCleanup *CleanupResult
+	cleanupMu   sync.Mutex
+	reloadCh    chan struct{}
 }
 
 func NewServer(store *Store, web fs.FS, openapiYAML, openapiJSON []byte, startedAt time.Time) *Server {
-	return &Server{store: store, web: web, openapiYAML: openapiYAML, openapiJSON: openapiJSON, startedAt: startedAt}
+	return &Server{
+		store:       store,
+		web:         web,
+		openapiYAML: openapiYAML,
+		openapiJSON: openapiJSON,
+		startedAt:   startedAt,
+		settings: CleanupSettings{
+			RetainInfoDays:         14,
+			RetainErrorDays:        90,
+			CleanupIntervalMinutes: 60,
+		},
+		reloadCh: make(chan struct{}, 1),
+	}
+}
+
+func (s *Server) SetInitialCleanupSettings(cfg CleanupSettings) {
+	s.settingsMu.Lock()
+	s.settings = cfg
+	s.settingsMu.Unlock()
+}
+
+func (s *Server) GetCleanupSettings() CleanupSettings {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	return s.settings
+}
+
+func (s *Server) RunCleanupOnce() (CleanupResult, error) {
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+	cfg := s.GetCleanupSettings()
+	now := time.Now().UnixMilli()
+	infoN, errN, orphanN, err := s.store.Cleanup(now, cfg.RetainInfoDays, cfg.RetainErrorDays)
+	if err != nil {
+		return CleanupResult{}, err
+	}
+	res := CleanupResult{
+		InfoDeleted:         infoN,
+		ErrorDeleted:        errN,
+		OrphanImagesDeleted: orphanN,
+		RanAt:               now,
+	}
+	s.settingsMu.Lock()
+	s.lastCleanup = &res
+	s.settingsMu.Unlock()
+	if infoN+errN+orphanN > 0 {
+		log.Printf("cleanup removed %d debug/info logs (>%dd), %d warn/error logs (>%dd), %d orphan images",
+			infoN, cfg.RetainInfoDays, errN, cfg.RetainErrorDays, orphanN)
+	}
+	return res, nil
+}
+
+func (s *Server) StartCleanupLoop(stop <-chan struct{}) {
+	go func() {
+		if _, err := s.RunCleanupOnce(); err != nil {
+			log.Printf("cleanup failed: %v", err)
+		}
+		for {
+			interval := time.Duration(s.GetCleanupSettings().CleanupIntervalMinutes) * time.Minute
+			if interval < time.Minute {
+				interval = time.Minute
+			}
+			timer := time.NewTimer(interval)
+			select {
+			case <-timer.C:
+				if _, err := s.RunCleanupOnce(); err != nil {
+					log.Printf("cleanup failed: %v", err)
+				}
+			case <-s.reloadCh:
+				timer.Stop()
+			case <-stop:
+				timer.Stop()
+				return
+			}
+		}
+	}()
 }
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
+	mux.HandleFunc("POST /api/cleanup", s.handlePostCleanup)
 	mux.HandleFunc("POST /api/logs", s.handlePostLogs)
 	mux.HandleFunc("GET /api/logs", s.handleListLogs)
 	mux.HandleFunc("DELETE /api/logs", s.handleDeleteLogsByFilter)
@@ -54,15 +139,13 @@ func (s *Server) Routes() http.Handler {
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/openapi.") {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Trace-Id")
-			w.Header().Set("Access-Control-Max-Age", "86400")
-			if r.Method == http.MethodOptions {
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "*")
+		w.Header().Set("Access-Control-Max-Age", "86400")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -261,7 +344,14 @@ func (s *Server) handlePostImage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("unsupported image type %q (allowed: png, jpeg, webp, gif)", mimeType))
 		return
 	}
-	img, err := s.store.SaveImage(data, mimeType, time.Now().UnixMilli())
+	compressed, outMIME, err := compressImage(r.Context(), data, mimeType)
+	if err != nil {
+		s.store.RecordWriteError()
+		log.Printf("compress image: %v", err)
+		writeErr(w, http.StatusInternalServerError, "failed to compress image")
+		return
+	}
+	img, err := s.store.SaveImage(compressed, outMIME, time.Now().UnixMilli())
 	if err != nil {
 		s.store.RecordWriteError()
 		log.Printf("save image: %v", err)
@@ -609,6 +699,71 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, meta)
+}
+
+func (s *Server) buildSettingsResponse() SettingsResponse {
+	s.settingsMu.Lock()
+	cfg := s.settings
+	var last *CleanupResult
+	if s.lastCleanup != nil {
+		cp := *s.lastCleanup
+		last = &cp
+	}
+	s.settingsMu.Unlock()
+	count, sizeMB, freeGB := s.store.ImagesStorageStats()
+	return SettingsResponse{
+		CleanupSettings:  cfg,
+		ImagesDir:        s.store.imagesDir,
+		ImagesDiskFreeGB: freeGB,
+		ImagesCount:      count,
+		ImagesSizeMB:     sizeMB,
+		LastCleanup:      last,
+	}
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.buildSettingsResponse())
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	body, err := readBody(r, 1<<16)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var cfg CleanupSettings
+	if err := json.Unmarshal(body, &cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	if err := validateCleanupSettings(cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.store.SaveCleanupSettings(cfg); err != nil {
+		s.store.RecordWriteError()
+		log.Printf("save settings: %v", err)
+		writeErr(w, http.StatusInternalServerError, "failed to save settings")
+		return
+	}
+	s.settingsMu.Lock()
+	s.settings = cfg
+	s.settingsMu.Unlock()
+	select {
+	case s.reloadCh <- struct{}{}:
+	default:
+	}
+	writeJSON(w, http.StatusOK, s.buildSettingsResponse())
+}
+
+func (s *Server) handlePostCleanup(w http.ResponseWriter, r *http.Request) {
+	res, err := s.RunCleanupOnce()
+	if err != nil {
+		log.Printf("manual cleanup failed: %v", err)
+		writeErr(w, http.StatusInternalServerError, "cleanup failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleOpenAPIYAML(w http.ResponseWriter, r *http.Request) {

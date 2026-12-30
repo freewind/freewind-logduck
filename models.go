@@ -13,8 +13,48 @@ import (
 const (
 	maxImagesPerLog   = 10
 	maxImageBytes     = 10 << 20
+	maxImageDim       = 1080
+	imageWebPQuality  = 80
 	orphanImageMaxAge = time.Hour
+
+	maxRetainDays             = 3650
+	maxCleanupIntervalMinutes = 7 * 24 * 60
 )
+
+type CleanupSettings struct {
+	RetainInfoDays         int `json:"retain_info_days"`
+	RetainErrorDays        int `json:"retain_error_days"`
+	CleanupIntervalMinutes int `json:"cleanup_interval_minutes"`
+}
+
+func validateCleanupSettings(s CleanupSettings) error {
+	if s.RetainInfoDays < 1 || s.RetainInfoDays > maxRetainDays {
+		return fmt.Errorf("retain_info_days must be between 1 and %d", maxRetainDays)
+	}
+	if s.RetainErrorDays < 1 || s.RetainErrorDays > maxRetainDays {
+		return fmt.Errorf("retain_error_days must be between 1 and %d", maxRetainDays)
+	}
+	if s.CleanupIntervalMinutes < 1 || s.CleanupIntervalMinutes > maxCleanupIntervalMinutes {
+		return fmt.Errorf("cleanup_interval_minutes must be between 1 and %d", maxCleanupIntervalMinutes)
+	}
+	return nil
+}
+
+type CleanupResult struct {
+	InfoDeleted         int64 `json:"info_deleted"`
+	ErrorDeleted        int64 `json:"error_deleted"`
+	OrphanImagesDeleted int64 `json:"orphan_images_deleted"`
+	RanAt               int64 `json:"ran_at"`
+}
+
+type SettingsResponse struct {
+	CleanupSettings
+	ImagesDir        string         `json:"images_dir"`
+	ImagesDiskFreeGB float64        `json:"images_disk_free_gb"`
+	ImagesCount      int64          `json:"images_count"`
+	ImagesSizeMB     float64        `json:"images_size_mb"`
+	LastCleanup      *CleanupResult `json:"last_cleanup"`
+}
 
 var allowedImageExts = map[string]string{
 	"image/png":  ".png",
