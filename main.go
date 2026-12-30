@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -54,6 +55,7 @@ func resolveBuildVersion() string {
 type Config struct {
 	Addr            string
 	DBPath          string
+	ImagesDir       string
 	RetainInfoDays  int
 	RetainErrorDays int
 	CleanupInterval time.Duration
@@ -93,10 +95,14 @@ func loadConfig() Config {
 	cfg := Config{}
 	flag.StringVar(&cfg.Addr, "addr", envOr("LOGDUCK_ADDR", "0.0.0.0:52740"), "listen address (env LOGDUCK_ADDR)")
 	flag.StringVar(&cfg.DBPath, "db", envOr("LOGDUCK_DB", "logduck.db"), "sqlite database path (env LOGDUCK_DB)")
+	flag.StringVar(&cfg.ImagesDir, "images-dir", envOr("LOGDUCK_IMAGES_DIR", ""), "image attachment storage dir (env LOGDUCK_IMAGES_DIR, default <db dir>/images)")
 	flag.IntVar(&cfg.RetainInfoDays, "retain-days", envIntOr("LOGDUCK_RETAIN_DAYS", 14), "retention days for debug/info logs (env LOGDUCK_RETAIN_DAYS)")
 	flag.IntVar(&cfg.RetainErrorDays, "retain-error-days", envIntOr("LOGDUCK_RETAIN_ERROR_DAYS", 90), "retention days for warn/error logs (env LOGDUCK_RETAIN_ERROR_DAYS)")
 	flag.DurationVar(&cfg.CleanupInterval, "cleanup-interval", envDurationOr("LOGDUCK_CLEANUP_INTERVAL", time.Hour), "cleanup interval (env LOGDUCK_CLEANUP_INTERVAL)")
 	flag.Parse()
+	if cfg.ImagesDir == "" {
+		cfg.ImagesDir = filepath.Join(filepath.Dir(cfg.DBPath), "images")
+	}
 	return cfg
 }
 
@@ -110,13 +116,13 @@ func openapiJSONFromYAML(raw []byte) ([]byte, error) {
 
 func runCleanup(store *Store, cfg Config) {
 	now := time.Now().UnixMilli()
-	infoN, errN, err := store.Cleanup(now, cfg.RetainInfoDays, cfg.RetainErrorDays)
+	infoN, errN, orphanN, err := store.Cleanup(now, cfg.RetainInfoDays, cfg.RetainErrorDays)
 	if err != nil {
 		log.Printf("cleanup failed: %v", err)
 		return
 	}
-	if infoN+errN > 0 {
-		log.Printf("cleanup removed %d debug/info logs (>%dd) and %d warn/error logs (>%dd)", infoN, cfg.RetainInfoDays, errN, cfg.RetainErrorDays)
+	if infoN+errN+orphanN > 0 {
+		log.Printf("cleanup removed %d debug/info logs (>%dd), %d warn/error logs (>%dd), %d orphan images", infoN, cfg.RetainInfoDays, errN, cfg.RetainErrorDays, orphanN)
 	}
 }
 
@@ -124,7 +130,7 @@ func main() {
 	buildVersion = resolveBuildVersion()
 	cfg := loadConfig()
 
-	store, err := OpenStore(cfg.DBPath)
+	store, err := OpenStore(cfg.DBPath, cfg.ImagesDir)
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}
@@ -237,7 +243,7 @@ func main() {
 	}()
 
 	go func() {
-		log.Printf("logduck listening on %s (version=%s, db=%s, retain debug/info=%dd, warn/error=%dd)", cfg.Addr, buildVersion, cfg.DBPath, cfg.RetainInfoDays, cfg.RetainErrorDays)
+		log.Printf("logduck listening on %s (version=%s, db=%s, images=%s, retain debug/info=%dd, warn/error=%dd)", cfg.Addr, buildVersion, cfg.DBPath, cfg.ImagesDir, cfg.RetainInfoDays, cfg.RetainErrorDays)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server: %v", err)
 		}

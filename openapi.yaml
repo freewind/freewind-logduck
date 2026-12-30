@@ -9,6 +9,7 @@ info:
     - 心跳在线状态按 last_seen_at 与 interval_sec 动态计算：
       `<= 1.5x` 为 online，`1.5x ~ 3x` 为 stale，`> 3x` 为 offline。
     - debug/info 日志默认保留 14 天，warn/error 默认保留 90 天。
+    - 图片附件通过 `POST /api/images` 上传（multipart 字段 `file`，支持 png/jpeg/webp/gif，单张最大 10MB），拿到 `id` 后在 `POST /api/logs` 的 `images` 字段绑定；删除或过期清理日志时同步删除关联图片文件，未绑定的孤儿图片 1 小时后自动清理。
 servers:
   - url: http://192.168.1.2:52740
     description: 家里软路由（内网）
@@ -107,6 +108,7 @@ paths:
         - { name: from, in: query, schema: { type: integer, format: int64 }, description: 起始时间（客户端毫秒时间戳，闭区间） }
         - { name: to, in: query, schema: { type: integer, format: int64 }, description: 结束时间（客户端毫秒时间戳，闭区间） }
         - { name: min_duration_ms, in: query, schema: { type: integer, format: int64 }, description: 最小耗时过滤（毫秒，含） }
+        - { name: has_images, in: query, schema: { type: boolean }, description: 为 true 时仅返回带图片附件的日志 }
         - { name: sort, in: query, schema: { type: string, enum: [time_desc, duration_desc], default: time_desc }, description: 排序方式：按时间倒序或按耗时倒序 }
         - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 500 }, description: 每页条数，最大 500 }
         - { name: offset, in: query, schema: { type: integer, default: 0 }, description: 偏移量 }
@@ -134,6 +136,7 @@ paths:
         - { name: q, in: query, schema: { type: string } }
         - { name: from, in: query, schema: { type: integer, format: int64 } }
         - { name: to, in: query, schema: { type: integer, format: int64 } }
+        - { name: has_images, in: query, schema: { type: boolean } }
       responses:
         '200':
           description: 删除成功
@@ -158,6 +161,54 @@ paths:
                 $ref: '#/components/schemas/DeleteResult'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/images:
+    post:
+      summary: 上传图片附件
+      description: "使用 `multipart/form-data` 上传单张图片（字段名 `file`），支持 `png` / `jpeg` / `webp` / `gif`，最大 10MB。返回图片元数据与 `id`，随后在 `POST /api/logs` 中通过 `images: [id]` 绑定到日志。未绑定的孤儿图片将在 1 小时后随清理任务删除。"
+      tags: [images]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: 图片文件（png/jpeg/webp/gif，最大 10MB）
+      responses:
+        '200':
+          description: 上传成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogImage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '413':
+          description: 图片超过大小上限
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/images/{id}:
+    get:
+      summary: 读取图片附件
+      tags: [images]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 图片原始内容（带 immutable 缓存头与 nosniff）
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/webp: { schema: { type: string, format: binary } }
+            image/gif: { schema: { type: string, format: binary } }
         '404':
           $ref: '#/components/responses/NotFound'
   /api/heartbeat:
@@ -339,6 +390,14 @@ components:
       required: [deleted]
       properties:
         deleted: { type: integer, format: int64 }
+    LogImage:
+      type: object
+      required: [id, url, mime_type, size_bytes]
+      properties:
+        id: { type: string, description: 图片唯一 ID（32 位十六进制） }
+        url: { type: string, description: "相对读取路径，如 /api/images/{id}" }
+        mime_type: { type: string, enum: [image/png, image/jpeg, image/webp, image/gif] }
+        size_bytes: { type: integer, format: int64 }
     LogInput:
       type: object
       required: [app, level, message]
@@ -354,6 +413,11 @@ components:
         duration_ms: { type: integer, format: int64 }
         trace_id: { type: string }
         extra: { description: 任意 JSON 值，服务端存为 JSON 文本 }
+        images:
+          type: array
+          maxItems: 10
+          items: { type: string }
+          description: 通过 POST /api/images 上传返回的图片 ID 列表（最多 10 张，每张仅能绑定一条日志）
         timestamp: { type: integer, format: int64, description: 客户端毫秒时间戳，缺省取服务端时间 }
     Log:
       type: object
@@ -371,6 +435,11 @@ components:
         duration_ms: { type: integer, format: int64 }
         trace_id: { type: string }
         extra: { nullable: true, description: 解析后的 JSON 值，无附加信息时为 null }
+        images:
+          type: array
+          items:
+            $ref: '#/components/schemas/LogImage'
+          description: 关联的图片附件列表，无附件时省略
         timestamp: { type: integer, format: int64, description: 客户端毫秒时间戳 }
         received_at: { type: integer, format: int64, description: 服务端接收毫秒时间戳 }
     LogList:

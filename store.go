@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -57,6 +60,18 @@ CREATE TRIGGER IF NOT EXISTS logs_ad AFTER DELETE ON logs BEGIN
   DELETE FROM logs_fts WHERE rowid = old.id;
 END;
 
+CREATE TABLE IF NOT EXISTS log_images (
+  id TEXT PRIMARY KEY,
+  log_id INTEGER,
+  storage_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_log_images_log_id ON log_images(log_id);
+CREATE INDEX IF NOT EXISTS idx_log_images_orphan ON log_images(created_at) WHERE log_id IS NULL;
+
 CREATE TABLE IF NOT EXISTS heartbeats (
   app TEXT NOT NULL,
   instance_id TEXT NOT NULL DEFAULT 'default',
@@ -76,6 +91,7 @@ CREATE TABLE IF NOT EXISTS heartbeats (
 type Store struct {
 	db          *sql.DB
 	readDB      *sql.DB
+	imagesDir   string
 	writeErrors atomic.Int64
 }
 
@@ -87,11 +103,14 @@ func (s *Store) WriteErrorsTotal() int64 {
 	return s.writeErrors.Load()
 }
 
-func OpenStore(path string) (*Store, error) {
+func OpenStore(path, imagesDir string) (*Store, error) {
 	if dir := filepath.Dir(path); dir != "." && dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
+	}
+	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create images dir: %w", err)
 	}
 	writeDSN := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", writeDSN)
@@ -112,7 +131,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("open sqlite reader: %w", err)
 	}
 	readDB.SetMaxOpenConns(4)
-	return &Store{db: db, readDB: readDB}, nil
+	return &Store{db: db, readDB: readDB, imagesDir: imagesDir}, nil
 }
 
 func (s *Store) Close() error {
@@ -124,9 +143,71 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.readDB.QueryRowContext(ctx, "SELECT 1").Scan(&one)
 }
 
+func (s *Store) SaveImage(data []byte, mimeType string, now int64) (LogImage, error) {
+	ext, ok := allowedImageExts[mimeType]
+	if !ok {
+		return LogImage{}, invalidInputf("unsupported image type %q", mimeType)
+	}
+	var rawID [16]byte
+	if _, err := rand.Read(rawID[:]); err != nil {
+		return LogImage{}, fmt.Errorf("generate image id: %w", err)
+	}
+	id := hex.EncodeToString(rawID[:])
+	relPath := time.UnixMilli(now).UTC().Format("2006-01") + "/" + id + ext
+	absPath := filepath.Join(s.imagesDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return LogImage{}, fmt.Errorf("create image dir: %w", err)
+	}
+	if err := os.WriteFile(absPath, data, 0o644); err != nil {
+		return LogImage{}, fmt.Errorf("write image file: %w", err)
+	}
+	sizeBytes := int64(len(data))
+	if _, err := s.db.Exec(`INSERT INTO log_images (id, log_id, storage_path, mime_type, size_bytes, created_at)
+		VALUES (?, NULL, ?, ?, ?, ?)`, id, relPath, mimeType, sizeBytes, now); err != nil {
+		_ = os.Remove(absPath)
+		return LogImage{}, err
+	}
+	return LogImage{
+		ID:        id,
+		URL:       "/api/images/" + id,
+		MimeType:  mimeType,
+		SizeBytes: sizeBytes,
+	}, nil
+}
+
+func (s *Store) GetImageFile(id string) (absPath, mimeType string, err error) {
+	var relPath string
+	err = s.readDB.QueryRow(`SELECT storage_path, mime_type FROM log_images WHERE id = ?`, id).Scan(&relPath, &mimeType)
+	if err != nil {
+		return "", "", err
+	}
+	return filepath.Join(s.imagesDir, filepath.FromSlash(relPath)), mimeType, nil
+}
+
+func (s *Store) removeImageFiles(relPaths []string) {
+	for _, relPath := range relPaths {
+		if relPath == "" {
+			continue
+		}
+		absPath := filepath.Join(s.imagesDir, filepath.FromSlash(relPath))
+		if err := os.Remove(absPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("remove image file %s: %v", absPath, err)
+		}
+	}
+}
+
 func (s *Store) InsertLogs(items []logInsert, now int64) (int, error) {
 	if len(items) == 0 {
 		return 0, nil
+	}
+	seenImages := map[string]struct{}{}
+	for _, it := range items {
+		for _, imgID := range it.ImageIDs {
+			if _, dup := seenImages[imgID]; dup {
+				return 0, invalidInputf("duplicate image id %q in batch", imgID)
+			}
+			seenImages[imgID] = struct{}{}
+		}
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -145,8 +226,32 @@ func (s *Store) InsertLogs(items []logInsert, now int64) (int, error) {
 		if it.DurationMS != nil {
 			duration = *it.DurationMS
 		}
-		if _, err := stmt.Exec(it.App, it.Version, it.Platform, it.DeviceID, it.Level, it.Tag, it.Message, it.Stack, duration, it.TraceID, it.Extra, it.Timestamp, now); err != nil {
+		res, err := stmt.Exec(it.App, it.Version, it.Platform, it.DeviceID, it.Level, it.Tag, it.Message, it.Stack, duration, it.TraceID, it.Extra, it.Timestamp, now)
+		if err != nil {
 			return 0, err
+		}
+		if len(it.ImageIDs) == 0 {
+			continue
+		}
+		logID, err := res.LastInsertId()
+		if err != nil {
+			return 0, err
+		}
+		for _, imgID := range it.ImageIDs {
+			var existingLogID sql.NullInt64
+			err := tx.QueryRow(`SELECT log_id FROM log_images WHERE id = ?`, imgID).Scan(&existingLogID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, invalidInputf("image %q not found", imgID)
+			}
+			if err != nil {
+				return 0, err
+			}
+			if existingLogID.Valid {
+				return 0, invalidInputf("image %q is already attached to another log", imgID)
+			}
+			if _, err := tx.Exec(`UPDATE log_images SET log_id = ? WHERE id = ?`, logID, imgID); err != nil {
+				return 0, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -167,6 +272,7 @@ type LogFilter struct {
 	From          *int64
 	To            *int64
 	MinDurationMS *int64
+	HasImages     bool
 	Sort          string
 	Limit         int
 	Offset        int
@@ -174,7 +280,7 @@ type LogFilter struct {
 
 func (f LogFilter) HasCondition() bool {
 	return f.App != "" || f.Version != "" || f.Platform != "" || f.DeviceID != "" ||
-		f.Level != "" || f.Tag != "" || f.TraceID != "" || f.Q != "" || f.From != nil || f.To != nil || f.MinDurationMS != nil
+		f.Level != "" || f.Tag != "" || f.TraceID != "" || f.Q != "" || f.From != nil || f.To != nil || f.MinDurationMS != nil || f.HasImages
 }
 
 func escapeLike(s string) string {
@@ -255,6 +361,9 @@ func buildLogWhere(f LogFilter) (string, []any, error) {
 	if f.MinDurationMS != nil {
 		add("duration_ms >= ?", *f.MinDurationMS)
 	}
+	if f.HasImages {
+		conds = append(conds, "EXISTS (SELECT 1 FROM log_images WHERE log_id = logs.id)")
+	}
 	if len(conds) == 0 {
 		return "", args, nil
 	}
@@ -318,15 +427,92 @@ func (s *Store) QueryLogs(f LogFilter) ([]Log, int, error) {
 		}
 		items = append(items, l)
 	}
-	return items, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err := s.attachLogImages(items); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
+}
+
+func (s *Store) attachLogImages(items []Log) error {
+	if len(items) == 0 {
+		return nil
+	}
+	indexByID := make(map[int64]int, len(items))
+	placeholders := make([]string, len(items))
+	args := make([]any, len(items))
+	for i := range items {
+		indexByID[items[i].ID] = i
+		placeholders[i] = "?"
+		args[i] = items[i].ID
+	}
+	rows, err := s.readDB.Query(`SELECT id, log_id, mime_type, size_bytes
+		FROM log_images
+		WHERE log_id IN (`+strings.Join(placeholders, ",")+`)
+		ORDER BY created_at ASC, id ASC`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var img LogImage
+		var logID int64
+		if err := rows.Scan(&img.ID, &logID, &img.MimeType, &img.SizeBytes); err != nil {
+			return err
+		}
+		img.URL = "/api/images/" + img.ID
+		if idx, ok := indexByID[logID]; ok {
+			items[idx].Images = append(items[idx].Images, img)
+		}
+	}
+	return rows.Err()
+}
+
+func collectStoragePaths(tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		paths = append(paths, p)
+	}
+	return paths, rows.Err()
 }
 
 func (s *Store) DeleteLog(id int64) (int64, error) {
-	res, err := s.db.Exec("DELETE FROM logs WHERE id = ?", id)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+	paths, err := collectStoragePaths(tx, `SELECT storage_path FROM log_images WHERE log_id = ?`, id)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM log_images WHERE log_id = ?`, id); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec("DELETE FROM logs WHERE id = ?", id)
+	if err != nil {
+		return 0, err
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.removeImageFiles(paths)
+	return deleted, nil
 }
 
 func (s *Store) DeleteLogsByFilter(f LogFilter) (int64, error) {
@@ -334,11 +520,31 @@ func (s *Store) DeleteLogsByFilter(f LogFilter) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	res, err := s.db.Exec("DELETE FROM logs"+where, args...)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+	paths, err := collectStoragePaths(tx, `SELECT storage_path FROM log_images WHERE log_id IN (SELECT id FROM logs`+where+`)`, args...)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM log_images WHERE log_id IN (SELECT id FROM logs`+where+`)`, args...); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec("DELETE FROM logs"+where, args...)
+	if err != nil {
+		return 0, err
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.removeImageFiles(paths)
+	return deleted, nil
 }
 
 func (s *Store) UpsertHeartbeat(h heartbeatInsert, now int64) error {
@@ -592,9 +798,9 @@ func (s *Store) Meta() (Meta, error) {
 	return m, nil
 }
 
-// Cleanup 按保留天数分批删除过期日志：debug/info 与 warn/error 两档各按 received_at 判定。
+// Cleanup 按保留天数分批删除过期日志，并同步清理关联及超时未绑定的图片文件。
 // 分批删每批 1000 行，避免首次 14 天到期时单事务长锁写并撑爆 WAL。
-func (s *Store) Cleanup(now int64, retainInfoDays, retainErrorDays int) (int64, int64, error) {
+func (s *Store) Cleanup(now int64, retainInfoDays, retainErrorDays int) (infoDeleted, errorDeleted, orphanImagesDeleted int64, err error) {
 	if retainInfoDays < 1 {
 		retainInfoDays = 1
 	}
@@ -603,34 +809,79 @@ func (s *Store) Cleanup(now int64, retainInfoDays, retainErrorDays int) (int64, 
 	}
 	infoCutoff := now - int64(retainInfoDays)*int64(24*time.Hour/time.Millisecond)
 	errorCutoff := now - int64(retainErrorDays)*int64(24*time.Hour/time.Millisecond)
-	n1, err := s.deleteExpiredBatched(infoCutoff, "'debug', 'info'")
+	infoDeleted, err = s.deleteExpiredBatched(infoCutoff, "'debug', 'info'")
 	if err != nil {
-		return n1, 0, err
+		return infoDeleted, 0, 0, err
 	}
-	n2, err := s.deleteExpiredBatched(errorCutoff, "'warn', 'error'")
-	return n1, n2, err
+	errorDeleted, err = s.deleteExpiredBatched(errorCutoff, "'warn', 'error'")
+	if err != nil {
+		return infoDeleted, errorDeleted, 0, err
+	}
+	orphanImagesDeleted, err = s.cleanupOrphanImages(now - orphanImageMaxAge.Milliseconds())
+	return infoDeleted, errorDeleted, orphanImagesDeleted, err
 }
 
 func (s *Store) deleteExpiredBatched(cutoff int64, levelsSQL string) (int64, error) {
 	const batchSize = 1000
-	q := `DELETE FROM logs WHERE id IN (
-		SELECT id FROM logs INDEXED BY idx_logs_received_at_level
+	selectIDs := `SELECT id FROM logs INDEXED BY idx_logs_received_at_level
 		WHERE received_at < ? AND level IN (` + levelsSQL + `)
-		LIMIT ?
-	)`
+		LIMIT ?`
 	var total int64
 	for {
-		res, err := s.db.Exec(q, cutoff, batchSize)
+		tx, err := s.db.Begin()
 		if err != nil {
 			return total, err
 		}
+		paths, err := collectStoragePaths(tx, `SELECT storage_path FROM log_images WHERE log_id IN (`+selectIDs+`)`, cutoff, batchSize)
+		if err != nil {
+			_ = tx.Rollback()
+			return total, err
+		}
+		if _, err := tx.Exec(`DELETE FROM log_images WHERE log_id IN (`+selectIDs+`)`, cutoff, batchSize); err != nil {
+			_ = tx.Rollback()
+			return total, err
+		}
+		res, err := tx.Exec(`DELETE FROM logs WHERE id IN (`+selectIDs+`)`, cutoff, batchSize)
+		if err != nil {
+			_ = tx.Rollback()
+			return total, err
+		}
 		n, _ := res.RowsAffected()
+		if err := tx.Commit(); err != nil {
+			return total, err
+		}
+		s.removeImageFiles(paths)
 		total += n
 		if n < batchSize {
 			return total, nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+func (s *Store) cleanupOrphanImages(cutoff int64) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	paths, err := collectStoragePaths(tx, `SELECT storage_path FROM log_images WHERE log_id IS NULL AND created_at < ?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	if len(paths) == 0 {
+		return 0, nil
+	}
+	res, err := tx.Exec(`DELETE FROM log_images WHERE log_id IS NULL AND created_at < ?`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	deleted, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.removeImageFiles(paths)
+	return deleted, nil
 }
 
 // FTSIndexHealthy 供启动日志确认 FTS5 虚表可用。
@@ -739,6 +990,8 @@ func (s *Store) QueryStats(f StatsFilter, now int64) ([]StatItem, error) {
 type SelfMetrics struct {
 	DBSizeMB         float64 `json:"db_size_mb"`
 	TotalLogs        int64   `json:"total_logs"`
+	ImagesCount      int64   `json:"images_count"`
+	ImagesSizeMB     float64 `json:"images_size_mb"`
 	DiskFreeGB       float64 `json:"disk_free_gb"`
 	MemMB            float64 `json:"mem_mb"`
 	Goroutines       int     `json:"goroutines"`
@@ -765,6 +1018,11 @@ func (s *Store) CollectSelfMetrics(dbPath string) SelfMetrics {
 	var total int64
 	if err := s.readDB.QueryRow(`SELECT COUNT(*) FROM logs`).Scan(&total); err == nil {
 		m.TotalLogs = total
+	}
+	var imgCount, imgBytes int64
+	if err := s.readDB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM log_images`).Scan(&imgCount, &imgBytes); err == nil {
+		m.ImagesCount = imgCount
+		m.ImagesSizeMB = math.Round(float64(imgBytes)/(1024*1024)*100) / 100
 	}
 
 	dir := filepath.Dir(dbPath)

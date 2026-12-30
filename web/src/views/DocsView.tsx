@@ -11,8 +11,10 @@ type SampleTab = "curl" | "typescript" | "kotlin" | "go";
 
 const endpoints: [string, string, string][] = [
   ["GET", "/api/health", "轻量健康检查（仅做 DB SELECT 1 连通性探测，不扫描日志表）"],
-  ["POST", "/api/logs", "写入日志：单条 JSON 对象或 JSON 数组批量上报，返回 {\"inserted\": n}"],
-  ["GET", "/api/logs", "查询日志：app / version / platform / device_id / level(阈值) / tag / trace_id / q / from / to / limit / offset，按时间倒序"],
+  ["POST", "/api/images", "上传图片附件：multipart/form-data 字段 file（png/jpeg/webp/gif，最大 10MB），返回 {id, url, mime_type, size_bytes}"],
+  ["GET", "/api/images/{id}", "读取图片附件内容"],
+  ["POST", "/api/logs", "写入日志：单条 JSON 对象或 JSON 数组批量上报（可选 images: [id]），返回 {\"inserted\": n}"],
+  ["GET", "/api/logs", "查询日志：app / version / platform / device_id / level(阈值) / tag / trace_id / q / from / to / has_images / limit / offset，按时间倒序"],
   ["DELETE", "/api/logs/{id}", "删除单条日志"],
   ["DELETE", "/api/logs", "按查询条件批量删除，至少需要一个筛选条件"],
   ["POST", "/api/heartbeat", "上报心跳：按 (app, instance_id) 覆盖保存最新快照"],
@@ -36,6 +38,7 @@ const logFields: [string, string, string][] = [
   ["duration_ms", "number", "耗时毫秒"],
   ["trace_id", "string", "链路追踪 ID"],
   ["extra", "object", "任意 JSON 附加信息"],
+  ["images", "string[]", "通过 POST /api/images 上传返回的图片 ID 列表（最多 10 张）"],
   ["timestamp", "number", "客户端毫秒时间戳，缺省取服务端时间"],
 ];
 
@@ -71,6 +74,16 @@ curl -X POST "$BASE/api/logs" -H 'Content-Type: application/json' -d '[
   {"app": "demo-app", "level": "info", "message": "app started"},
   {"app": "demo-app", "level": "warn", "message": "slow request", "duration_ms": 1200}
 ]'
+
+# 上传截图并绑定到日志
+IMG_ID=$(curl -s -X POST "$BASE/api/images" -F "file=@screenshot.png" | jq -r '.id')
+curl -X POST "$BASE/api/logs" -H 'Content-Type: application/json' -d "{
+  \"app\": \"demo-app\",
+  \"level\": \"error\",
+  \"tag\": \"screenshot\",
+  \"message\": \"页面布局错位\",
+  \"images\": [\"$IMG_ID\"]
+}"
 
 # 心跳
 curl -X POST "$BASE/api/heartbeat" -H 'Content-Type: application/json' -d '{

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"os"
 	"path"
 	"runtime/debug"
 	"strconv"
@@ -36,6 +38,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/logs", s.handleListLogs)
 	mux.HandleFunc("DELETE /api/logs", s.handleDeleteLogsByFilter)
 	mux.HandleFunc("DELETE /api/logs/{id}", s.handleDeleteLog)
+	mux.HandleFunc("POST /api/images", s.handlePostImage)
+	mux.HandleFunc("GET /api/images/{id}", s.handleGetImage)
 	mux.HandleFunc("POST /api/heartbeat", s.handlePostHeartbeat)
 	mux.HandleFunc("GET /api/heartbeats", s.handleListHeartbeats)
 	mux.HandleFunc("DELETE /api/heartbeats/{app}/{instanceId}", s.handleDeleteHeartbeat)
@@ -182,12 +186,124 @@ func (s *Server) handlePostLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	inserted, err := s.store.InsertLogs(items, now)
 	if err != nil {
+		if errors.Is(err, errInvalidInput) {
+			writeErr(w, http.StatusBadRequest, strings.TrimPrefix(err.Error(), errInvalidInput.Error()+": "))
+			return
+		}
 		s.store.RecordWriteError()
 		log.Printf("insert logs: %v", err)
 		writeErr(w, http.StatusInternalServerError, "failed to write logs")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"inserted": inserted})
+}
+
+func (s *Server) handlePostImage(w http.ResponseWriter, r *http.Request) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "multipart/form-data" {
+		writeErr(w, http.StatusBadRequest, "content-type must be multipart/form-data")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxImageBytes+(1<<20))
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid multipart body: "+err.Error())
+		return
+	}
+	var data []byte
+	found := false
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("image exceeds maximum size of %d MB", maxImageBytes>>20))
+				return
+			}
+			writeErr(w, http.StatusBadRequest, "failed to read multipart body: "+err.Error())
+			return
+		}
+		if part.FormName() != "file" {
+			_ = part.Close()
+			continue
+		}
+		found = true
+		data, err = io.ReadAll(io.LimitReader(part, maxImageBytes+1))
+		_ = part.Close()
+		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("image exceeds maximum size of %d MB", maxImageBytes>>20))
+				return
+			}
+			writeErr(w, http.StatusBadRequest, "failed to read uploaded file")
+			return
+		}
+		break
+	}
+	if !found {
+		writeErr(w, http.StatusBadRequest, "multipart field 'file' is required")
+		return
+	}
+	if len(data) == 0 {
+		writeErr(w, http.StatusBadRequest, "uploaded image is empty")
+		return
+	}
+	if len(data) > maxImageBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("image exceeds maximum size of %d MB", maxImageBytes>>20))
+		return
+	}
+	mimeType := http.DetectContentType(data)
+	if _, ok := allowedImageExts[mimeType]; !ok {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("unsupported image type %q (allowed: png, jpeg, webp, gif)", mimeType))
+		return
+	}
+	img, err := s.store.SaveImage(data, mimeType, time.Now().UnixMilli())
+	if err != nil {
+		s.store.RecordWriteError()
+		log.Printf("save image: %v", err)
+		writeErr(w, http.StatusInternalServerError, "failed to save image")
+		return
+	}
+	writeJSON(w, http.StatusOK, img)
+}
+
+func (s *Server) handleGetImage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	absPath, mimeType, err := s.store.GetImageFile(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, http.StatusNotFound, "image not found")
+		return
+	}
+	if err != nil {
+		log.Printf("get image %s: %v", id, err)
+		writeErr(w, http.StatusInternalServerError, "failed to load image")
+		return
+	}
+	f, err := os.Open(absPath)
+	if errors.Is(err, os.ErrNotExist) {
+		writeErr(w, http.StatusNotFound, "image not found")
+		return
+	}
+	if err != nil {
+		log.Printf("open image %s: %v", absPath, err)
+		writeErr(w, http.StatusInternalServerError, "failed to open image")
+		return
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		log.Printf("stat image %s: %v", absPath, err)
+		writeErr(w, http.StatusInternalServerError, "failed to stat image")
+		return
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeContent(w, r, id, stat.ModTime(), f)
 }
 
 func parseOptionalInt64(values map[string][]string, key string) (*int64, error) {
@@ -234,6 +350,13 @@ func parseLogFilter(q map[string][]string) (LogFilter, error) {
 	}
 	if f.MinDurationMS, err = parseOptionalInt64(q, "min_duration_ms"); err != nil {
 		return f, err
+	}
+	switch strings.ToLower(strings.TrimSpace(firstValue(q, "has_images"))) {
+	case "", "0", "false":
+	case "1", "true":
+		f.HasImages = true
+	default:
+		return f, errors.New("has_images must be true or false")
 	}
 	sortBy := strings.TrimSpace(firstValue(q, "sort"))
 	if sortBy != "" && sortBy != "time_desc" && sortBy != "duration_desc" {

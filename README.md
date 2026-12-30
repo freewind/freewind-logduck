@@ -12,6 +12,7 @@
 |---|---|---|---|
 | `-addr` | `LOGDUCK_ADDR` | `0.0.0.0:52740` | 监听地址 |
 | `-db` | `LOGDUCK_DB` | `logduck.db` | SQLite 文件路径 |
+| `-images-dir` | `LOGDUCK_IMAGES_DIR` | `<db所在目录>/images` | 图片附件存储目录 |
 | `-retain-days` | `LOGDUCK_RETAIN_DAYS` | `14` | debug/info 日志保留天数 |
 | `-retain-error-days` | `LOGDUCK_RETAIN_ERROR_DAYS` | `90` | warn/error 日志保留天数 |
 | `-cleanup-interval` | `LOGDUCK_CLEANUP_INTERVAL` | `1h` | 后台清理间隔（Go duration 或秒数） |
@@ -22,6 +23,7 @@
 
 - `logs`：`id`、`app`、`version`、`platform`、`device_id`、`level`、`tag`、`message`、`stack`、`duration_ms`、`trace_id`、`extra`、`timestamp`、`received_at`；建立 `level`、`version`、`trace_id` 单列索引及 `(received_at, level)`、`(app, timestamp DESC, id DESC)`、`(app, level, timestamp DESC, id DESC)`、`(timestamp, level, app)`、`(app, version, level, timestamp)` 复合索引。
 - `logs_fts`：FTS5 虚表，索引 `message`、`stack`、`extra`，由触发器随 `logs` 增删同步。
+- `log_images`：`id`、`log_id`、`storage_path`、`mime_type`、`size_bytes`、`created_at`；图片文件按 `YYYY-MM/<id>.<ext>` 存于 `-images-dir`（默认 `<db所在目录>/images`），随日志删除或过期清理同步删盘，未绑定的孤儿图片 1 小时后自动清理。
 - `heartbeats`：以 `(app, instance_id)` 为主键，UPSERT 保存最新快照；查询时按 `last_seen_at` 与 `interval_sec` 动态计算 `online`（`<= 1.5x`）、`stale`（`1.5x ~ 3x`）、`offline`（`> 3x`）。
 
 ## HTTP API
@@ -29,8 +31,10 @@
 完整规范见 `GET /openapi.yaml` 与 `GET /openapi.json`，页面文档在 `/docs`。
 
 - `GET /api/health`：轻量健康检查（只做 DB `SELECT 1` 探测，返回版本、运行时长、写错计数，不扫日志表）
-- `POST /api/logs`：单条对象或数组批量写入，返回 `{"inserted": n}`
-- `GET /api/logs`：按 `app`、`version`、`platform`、`device_id`、`level`（阈值）、`tag`、`trace_id`、`q`、`from`、`to`、`min_duration_ms`、`sort`（`time_desc | duration_desc`）、`limit`、`offset` 查询
+- `POST /api/images`：上传图片附件（`multipart/form-data` 字段 `file`，支持 png/jpeg/webp/gif，最大 10MB），返回 `{id, url, mime_type, size_bytes}`
+- `GET /api/images/{id}`：读取图片附件
+- `POST /api/logs`：单条对象或数组批量写入（可选 `images: [id]` 绑定已上传图片，最多 10 张），返回 `{"inserted": n}`
+- `GET /api/logs`：按 `app`、`version`、`platform`、`device_id`、`level`（阈值）、`tag`、`trace_id`、`q`、`from`、`to`、`min_duration_ms`、`has_images`、`sort`（`time_desc | duration_desc`）、`limit`、`offset` 查询
 - `DELETE /api/logs/{id}`、`DELETE /api/logs`（按条件批量删，至少一个条件）
 - `POST /api/heartbeat`、`GET /api/heartbeats`（`app`、`status`、`health` 筛选）、`DELETE /api/heartbeats/{app}/{instanceId}`
 - `GET /api/overview`：按应用聚合在线实例数、1h/24h 的 error/warn 计数、最新版本及最新版本 24h 报错数与最近一条报错

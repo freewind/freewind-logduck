@@ -1,5 +1,12 @@
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
+export type LogImage = {
+  id: string;
+  url: string;
+  mime_type: string;
+  size_bytes: number;
+};
+
 export type LogItem = {
   id: number;
   app: string;
@@ -13,8 +20,25 @@ export type LogItem = {
   duration_ms?: number;
   trace_id: string;
   extra: unknown;
+  images?: LogImage[];
   timestamp: number;
   received_at: number;
+};
+
+export type LogInput = {
+  app: string;
+  level: LogLevel;
+  message: string;
+  version?: string;
+  platform?: string;
+  device_id?: string;
+  tag?: string;
+  stack?: string;
+  duration_ms?: number;
+  trace_id?: string;
+  extra?: unknown;
+  images?: string[];
+  timestamp?: number;
 };
 
 export type LogListResponse = {
@@ -95,14 +119,15 @@ export type LogQuery = {
   q?: string;
   from?: number;
   to?: number;
+  has_images?: boolean;
   limit?: number;
   offset?: number;
 };
 
-function buildQuery(params: Record<string, string | number | undefined>) {
+function buildQuery(params: Record<string, string | number | boolean | undefined>) {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
-    if (value === undefined || value === "" || value === null) continue;
+    if (value === undefined || value === "" || value === null || value === false) continue;
     search.set(key, String(value));
   }
   const text = search.toString();
@@ -110,8 +135,9 @@ function buildQuery(params: Record<string, string | number | undefined>) {
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const isFormData = init?.body instanceof FormData;
   const res = await fetch(url, {
-    headers: init?.body ? { "Content-Type": "application/json" } : undefined,
+    headers: init?.body && !isFormData ? { "Content-Type": "application/json" } : undefined,
     ...init,
   });
   if (!res.ok) {
@@ -129,6 +155,22 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export function fetchLogs(query: LogQuery) {
   return request<LogListResponse>(`/api/logs${buildQuery({ ...query })}`);
+}
+
+export function createLog(payload: LogInput) {
+  return request<{ inserted: number }>("/api/logs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function uploadImage(file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  return request<LogImage>("/api/images", {
+    method: "POST",
+    body: form,
+  });
 }
 
 export function deleteLog(id: number) {

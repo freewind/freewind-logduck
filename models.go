@@ -6,8 +6,28 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 )
+
+const (
+	maxImagesPerLog   = 10
+	maxImageBytes     = 10 << 20
+	orphanImageMaxAge = time.Hour
+)
+
+var allowedImageExts = map[string]string{
+	"image/png":  ".png",
+	"image/jpeg": ".jpg",
+	"image/gif":  ".gif",
+	"image/webp": ".webp",
+}
+
+var errInvalidInput = errors.New("invalid input")
+
+func invalidInputf(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{errInvalidInput}, args...)...)
+}
 
 var levelOrder = []string{"debug", "info", "warn", "error"}
 
@@ -16,6 +36,13 @@ var levelRank = map[string]int{
 	"info":  1,
 	"warn":  2,
 	"error": 3,
+}
+
+type LogImage struct {
+	ID        string `json:"id"`
+	URL       string `json:"url"`
+	MimeType  string `json:"mime_type"`
+	SizeBytes int64  `json:"size_bytes"`
 }
 
 type Log struct {
@@ -31,6 +58,7 @@ type Log struct {
 	DurationMS *int64          `json:"duration_ms,omitempty"`
 	TraceID    string          `json:"trace_id"`
 	Extra      json.RawMessage `json:"extra"`
+	Images     []LogImage      `json:"images,omitempty"`
 	Timestamp  int64           `json:"timestamp"`
 	ReceivedAt int64           `json:"received_at"`
 }
@@ -47,6 +75,7 @@ type LogInput struct {
 	DurationMS *int64          `json:"duration_ms"`
 	TraceID    string          `json:"trace_id"`
 	Extra      json.RawMessage `json:"extra"`
+	Images     []string        `json:"images"`
 	Timestamp  *int64          `json:"timestamp"`
 }
 
@@ -62,6 +91,7 @@ type logInsert struct {
 	DurationMS *int64
 	TraceID    string
 	Extra      string
+	ImageIDs   []string
 	Timestamp  int64
 }
 
@@ -85,6 +115,25 @@ func parseLogInput(raw json.RawMessage, now int64) (logInsert, error) {
 	if err != nil {
 		return logInsert{}, fmt.Errorf("extra: %v", err)
 	}
+	if len(in.Images) > maxImagesPerLog {
+		return logInsert{}, fmt.Errorf("images cannot exceed %d items", maxImagesPerLog)
+	}
+	var imageIDs []string
+	if len(in.Images) > 0 {
+		imageIDs = make([]string, 0, len(in.Images))
+		seen := make(map[string]struct{}, len(in.Images))
+		for _, rawID := range in.Images {
+			id := strings.TrimSpace(rawID)
+			if id == "" {
+				return logInsert{}, errors.New("images entries must be non-empty image ids")
+			}
+			if _, dup := seen[id]; dup {
+				return logInsert{}, fmt.Errorf("duplicate image id %q", id)
+			}
+			seen[id] = struct{}{}
+			imageIDs = append(imageIDs, id)
+		}
+	}
 	ts := now
 	if in.Timestamp != nil && *in.Timestamp > 0 {
 		ts = *in.Timestamp
@@ -101,6 +150,7 @@ func parseLogInput(raw json.RawMessage, now int64) (logInsert, error) {
 		DurationMS: in.DurationMS,
 		TraceID:    strings.TrimSpace(in.TraceID),
 		Extra:      extra,
+		ImageIDs:   imageIDs,
 		Timestamp:  ts,
 	}, nil
 }
